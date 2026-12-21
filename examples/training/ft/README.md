@@ -51,11 +51,21 @@ draft-only training on its own; it is a bootstrap for the distillation
 step, not a substitute.
 
 ### `qlora`
-Planned, not wired. LoRA adapter tensors live outside `llama_model`
-(`llama-adapter.cpp`), so `llama_opt`'s param filter cannot update them.
-The mode is refused with an explanation instead of silently training full
-weights. The intended design is: frozen quantized base + trainable
-`lora_a`/`lora_b` in a separate `ggml_opt` pass over the adapter tensors.
+Frozen base (typically quantized, e.g. NVFP4) + trainable LoRA
+`lora_a`/`lora_b` adapters only. `llama_opt` marks adapter tensors as
+params when `train_lora` is set (base weights are never flagged), so the
+optimizer updates only the adapters. With no `--lora` given, a fresh
+adapter is generated from the base GGUF (`--ft-lora-rank`,
+`--ft-lora-alpha`): F32 `a` (random normal) and zero `b` for the attn
+q/k/v/output and ffn gate/up/down targets. The trained adapter is saved
+to `--output` as a LoRA GGUF (load it with `--lora`). Adapter tensors are
+F32, so they train on CPU and CUDA regardless of the base dtype.
+
+Note: BF16/F16 full-parameter training is now marked as trainable too,
+but the BF16 backward paths for weight gradients (e.g. `MUL_MAT_BACK`
+with a BF16 weight) are not fully supported yet, so `--ft-master bf16`
+full FT can abort in `ggml_build_backward_expand`. QLoRA and F32 full FT
+work; BF16 full FT needs those backward ops.
 
 ## Examples
 

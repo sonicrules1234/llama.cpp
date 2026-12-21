@@ -518,6 +518,31 @@ void llama_adapter_lora_free(llama_adapter_lora * adapter) {
     delete adapter;
 }
 
+size_t llama_adapter_lora_tensor_count(const struct llama_adapter_lora * adapter) {
+    return adapter ? adapter->ab_map.size() * 2 : 0;
+}
+
+static ggml_tensor * llama_adapter_lora_tensor_at(const struct llama_adapter_lora * adapter, size_t idx, bool & ok) {
+    size_t i = 0;
+    for (auto & ab : adapter->ab_map) {
+        if (i++ == idx && ab.second.a) return ab.second.a;
+        if (i++ == idx && ab.second.b) return ab.second.b;
+    }
+    ok = false;
+    return nullptr;
+}
+
+const char * llama_adapter_lora_tensor_name(const struct llama_adapter_lora * adapter, size_t idx) {
+    bool ok = true;
+    ggml_tensor * t = adapter ? llama_adapter_lora_tensor_at(adapter, idx, ok) : nullptr;
+    return (ok && t) ? t->name : nullptr;
+}
+
+struct ggml_tensor * llama_adapter_lora_get_tensor(const struct llama_adapter_lora * adapter, size_t idx) {
+    bool ok = true;
+    return adapter ? llama_adapter_lora_tensor_at(adapter, idx, ok) : nullptr;
+}
+
 uint64_t llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter) {
     if (!adapter) {
         return 0;

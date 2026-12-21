@@ -19,6 +19,7 @@
 #include "log.h"
 #include "llama.h"
 #include "ft_config.h"
+#include "ft_lora.h"
 #include "ft_master.h"
 #include "ft_qad.h"
 
@@ -80,6 +81,18 @@ int main(int argc, char ** argv) {
     if (params.cache_type_k != GGML_TYPE_F32) params.cache_type_k = GGML_TYPE_F32;
     if (params.cache_type_v != GGML_TYPE_F32) params.cache_type_v = GGML_TYPE_F32;
 
+    if (cfg.mode == ft::Mode::QLORA && params.lora_adapters.empty()) {
+        if (params.model.path.empty() || params.out_file.empty()) {
+            LOG_ERR("ft: qlora needs --model and --output (adapter is generated from the base model)\n");
+            return 1;
+        }
+        std::string adapter_path = params.out_file + ".lora.gguf";
+        if (!ft::generate_lora_adapter_from_gguf(params.model.path, adapter_path, cfg.lora_rank, cfg.lora_alpha)) {
+            return 1;
+        }
+        params.lora_adapters.push_back({adapter_path, 1.0f, "", ""});
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
     auto llama_init = common_init_from_params(params);
@@ -104,7 +117,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     // BF16 master by default: halves weight memory vs F32; AdamW grads/m/v stay F32.
-    if (ft::convert_master_dtype(model, cfg.master) < 0) { LOG_ERR("ft: master dtype conversion failed\n"); return 1; }
+    // QLoRA keeps the base exactly as loaded (frozen, usually quantized).
+    if (cfg.mode != ft::Mode::QLORA && ft::convert_master_dtype(model, cfg.master) < 0) { LOG_ERR("ft: master dtype conversion failed\n"); return 1; }
 
     if (cfg.dry_run) {
         LOG_INF("ft: dry run OK: %zu tensors, n_layer=%d n_embd=%d\n",
@@ -123,6 +137,7 @@ int main(int argc, char ** argv) {
         /*get_opt_pars =*/ common_opt_lr_pars,
         /*get_opt_pars_ud =*/ &params.lr,
         /*optimizer_type =*/ params.optimizer,
+        /*train_lora =*/ cfg.mode == ft::Mode::QLORA,
     };
     llama_opt_init(ctx, model, lopt_params);
     const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
@@ -145,6 +160,13 @@ int main(int argc, char ** argv) {
     ggml_opt_result_free(result_eval);
 
     if (params.out_file.empty()) { LOG_ERR("ft: --output required\n"); return 1; }
+    if (cfg.mode == ft::Mode::QLORA) {
+        if (llama_init->lora().empty()) { LOG_ERR("ft: no adapter loaded for qlora save\n"); return 1; }
+        if (!ft::save_lora_adapter(llama_init->lora().front().get(), params.out_file.c_str())) return 1;
+        std::remove((params.out_file + ".lora.gguf").c_str()); // generated init adapter; trained one is in params.out_file
+        llama_backend_free();
+        return 0;
+    }
     llama_model_save_to_file(model, params.out_file.c_str());
     LOG_INF("ft: saved %s master to %s\n", ggml_type_name(cfg.master), params.out_file.c_str());
     if (!cfg.export_quant.empty()) {

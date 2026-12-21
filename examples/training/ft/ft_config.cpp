@@ -95,13 +95,6 @@ bool validate_config(const Config & cfg, std::string & err) {
         err = "dflash2 needs --ft-target <teacher.gguf> (or --ft-allow-draft-only)"; return false;
     }
     if (cfg.mode == Mode::QLORA && cfg.lora_rank < 1) { err = "--ft-lora-rank must be >= 1"; return false; }
-    // QLoRA: base must be quantized; adapter tensors are not in llama_model's tensor list,
-    // so llama_opt cannot train them yet. Refuse early rather than silently training full weights.
-    if (cfg.mode == Mode::QLORA) {
-        err = "qlora is not wired yet: LoRA adapter tensors live outside llama_model and llama_opt "
-              "cannot update them; use --ft-mode sft (full FT) or qad-nvfp4 for now";
-        return false;
-    }
     for (const auto & d : cfg.devices) {
         if (d.budget_bytes < 0) { err = "negative budget for device " + d.kind + d.id; return false; }
     }

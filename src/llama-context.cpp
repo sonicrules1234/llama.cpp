@@ -4623,7 +4623,7 @@ size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
 //
 
 static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter param_filter, void * userdata) {
-    if (!tensor || tensor->type != GGML_TYPE_F32) {
+    if (!tensor || (tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_BF16)) {
         return;
     }
     if (!param_filter(tensor, userdata)) {
@@ -4672,25 +4672,35 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     llama_opt_param_filter param_filter = lopt_params.param_filter;
     void * param_filter_ud              = lopt_params.param_filter_ud;
 
-  //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
-    llama_set_param(model->type_embd,       param_filter, param_filter_ud);
-    llama_set_param(model->pos_embd,        param_filter, param_filter_ud);
-    llama_set_param(model->tok_norm,        param_filter, param_filter_ud);
-    llama_set_param(model->tok_norm_b,      param_filter, param_filter_ud);
-    llama_set_param(model->output_norm,     param_filter, param_filter_ud);
-    llama_set_param(model->output_norm_b,   param_filter, param_filter_ud);
-    llama_set_param(model->output,          param_filter, param_filter_ud);
-    llama_set_param(model->output_b,        param_filter, param_filter_ud);
-    llama_set_param(model->output_norm_enc, param_filter, param_filter_ud);
-    llama_set_param(model->cls,             param_filter, param_filter_ud);
-    llama_set_param(model->cls_b,           param_filter, param_filter_ud);
-    llama_set_param(model->cls_out,         param_filter, param_filter_ud);
-    llama_set_param(model->cls_out_b,       param_filter, param_filter_ud);
-    llama_set_param(model->cls_norm,        param_filter, param_filter_ud);
+    if (!lopt_params.train_lora) {
+      //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
+        llama_set_param(model->type_embd,       param_filter, param_filter_ud);
+        llama_set_param(model->pos_embd,        param_filter, param_filter_ud);
+        llama_set_param(model->tok_norm,        param_filter, param_filter_ud);
+        llama_set_param(model->tok_norm_b,      param_filter, param_filter_ud);
+        llama_set_param(model->output_norm,     param_filter, param_filter_ud);
+        llama_set_param(model->output_norm_b,   param_filter, param_filter_ud);
+        llama_set_param(model->output,          param_filter, param_filter_ud);
+        llama_set_param(model->output_b,        param_filter, param_filter_ud);
+        llama_set_param(model->output_norm_enc, param_filter, param_filter_ud);
+        llama_set_param(model->cls,             param_filter, param_filter_ud);
+        llama_set_param(model->cls_b,           param_filter, param_filter_ud);
+        llama_set_param(model->cls_out,         param_filter, param_filter_ud);
+        llama_set_param(model->cls_out_b,       param_filter, param_filter_ud);
+        llama_set_param(model->cls_norm,        param_filter, param_filter_ud);
 
-    for (struct llama_layer & layer : model->layers) {
-        for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
-            llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
+        for (struct llama_layer & layer : model->layers) {
+            for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
+                llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
+            }
+        }
+    } else {
+        // QLoRA: base weights stay frozen (quantized or not); only adapter a/b tensors are trainable
+        for (auto & kv : *loras) {
+            for (auto & ab : kv.first->ab_map) {
+                llama_set_param(ab.second.a, param_filter, param_filter_ud);
+                llama_set_param(ab.second.b, param_filter, param_filter_ud);
+            }
         }
     }
 }

@@ -761,6 +761,12 @@ extern "C" {
     // NOTE: loaded adapters that are not manually freed will be freed when the associated model is deleted
     LLAMA_API void llama_adapter_lora_free(struct llama_adapter_lora * adapter);
 
+    // Enumerate adapter tensors (a and b for each target, 2 * n_targets entries).
+    // llama_adapter_lora_get_tensor and llama_adapter_lora_tensor_name use the same order.
+    LLAMA_API size_t llama_adapter_lora_tensor_count(const struct llama_adapter_lora * adapter);
+    LLAMA_API const char * llama_adapter_lora_tensor_name(const struct llama_adapter_lora * adapter, size_t idx);
+    LLAMA_API struct ggml_tensor * llama_adapter_lora_get_tensor(const struct llama_adapter_lora * adapter, size_t idx);
+
     // Get the invocation tokens if the current lora is an alora
     LLAMA_API uint64_t            llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter);
     LLAMA_API const llama_token * llama_adapter_get_alora_invocation_tokens  (const struct llama_adapter_lora * adapter);
@@ -1771,6 +1777,8 @@ extern "C" {
         void * get_opt_pars_ud;                     // userdata for calculating optimizer parameters
 
         enum ggml_opt_optimizer_type optimizer_type;
+
+        bool train_lora; // if true, only LoRA adapter a/b tensors are trainable (base model frozen)
     };
 
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
