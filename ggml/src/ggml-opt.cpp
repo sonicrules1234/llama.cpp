@@ -35,7 +35,8 @@ struct ggml_opt_context {
     struct ggml_context      * ctx_cpu              = nullptr;
     struct ggml_context      * ctx_compute          = nullptr;
     struct ggml_context      * ctx_copy             = nullptr;
-    ggml_backend_buffer_t      buf_static           = nullptr;
+    ggml_backend_buffer_t      buf_static           = nullptr; // legacy single-buffer flag (kept for compat checks)
+    std::vector<ggml_backend_buffer_t> buf_statics;            // sharded static state, one buffer per buffer type
     ggml_backend_buffer_t      buf_cpu              = nullptr;
     std::mt19937               rng;
     enum ggml_opt_loss_type    loss_type;
@@ -319,6 +320,46 @@ static ggml_cgraph * dup_graph(ggml_context * ctx, ggml_cgraph * src) {
     return dst;
 }
 
+// Allocate ctx_static (grad accumulators, AdamW momenta, labels/loss) sharded
+// by the buffer type of the corresponding parameter tensor, so a large model
+// spread over several devices does not need all optimizer state on backend 0.
+static void ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
+    std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> groups;
+    auto fallback = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+    auto buft_for_node = [&](ggml_tensor * node) -> ggml_backend_buffer_type_t {
+        return node->buffer ? ggml_backend_buffer_get_type(node->buffer) : fallback;
+    };
+    auto add = [&](ggml_tensor * t, ggml_backend_buffer_type_t buft) {
+        if (t && t->data == nullptr) {
+            groups[buft].push_back(t);
+        }
+    };
+    for (size_t i = 0; i < opt_ctx->grad_accs.size() && i < (size_t) opt_ctx->gf->n_nodes; ++i) {
+        add(opt_ctx->grad_accs[i], buft_for_node(opt_ctx->gf->nodes[i]));
+    }
+    for (size_t i = 0; i < opt_ctx->grad_m.size() && i < (size_t) opt_ctx->gf->n_nodes; ++i) {
+        auto buft = buft_for_node(opt_ctx->gf->nodes[i]);
+        add(opt_ctx->grad_m[i], buft);
+        add(opt_ctx->grad_v[i], buft);
+    }
+    add(opt_ctx->inputs, fallback);
+    add(opt_ctx->outputs, fallback);
+    add(opt_ctx->labels, fallback);
+    add(opt_ctx->loss, fallback);
+    add(opt_ctx->pred, fallback);
+    add(opt_ctx->ncorrect, fallback);
+    for (auto & kv : groups) {
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(kv.first, kv.second.data(), (int) kv.second.size());
+        if (!buf) {
+            GGML_ABORT("ggml_opt_alloc_static: failed to allocate %s buffer for %zu tensors", ggml_backend_buft_name(kv.first), kv.second.size());
+        }
+        opt_ctx->buf_statics.push_back(buf);
+    }
+    if (!opt_ctx->buf_statics.empty()) {
+        opt_ctx->buf_static = opt_ctx->buf_statics.front();
+    }
+}
+
 static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     GGML_ASSERT(opt_ctx->ctx_compute && "no compute context set, either use static graphs or set one with ggml_opt_prepare_alloc");
     GGML_ASSERT((!opt_ctx->static_graphs || opt_ctx->inputs->data) && "when using static graphs the inputs must be allocated statically");
@@ -450,8 +491,7 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             return;
         }
     } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_FORWARD) {
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+        ggml_opt_alloc_static(opt_ctx);
         return;
     }
 
@@ -489,12 +529,12 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     opt_ctx->gb_grad = ggml_graph_dup(opt_ctx->ctx_compute, opt_ctx->gf, /*force_grads =*/ true);
     ggml_build_backward_expand(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->grad_accs.data());
 
-    if (opt_ctx->buf_static) {
-        if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD) {
-            return;
-        }
+    if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD) {
+        ggml_opt_alloc_static(opt_ctx);
+        ggml_graph_reset(opt_ctx->gb_grad);
+        return;
     } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_GRAD) {
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+        ggml_opt_alloc_static(opt_ctx);
         ggml_graph_reset(opt_ctx->gb_grad);
     }
 
@@ -537,9 +577,8 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         }
     }
 
-    if (!opt_ctx->buf_static) {
-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+    if (opt_ctx->buf_statics.empty()) {
+        ggml_opt_alloc_static(opt_ctx);
         ggml_graph_reset(opt_ctx->gb_opt);
     }
 
@@ -585,7 +624,9 @@ void ggml_opt_free(ggml_opt_context_t opt_ctx) {
     if (opt_ctx == nullptr) {
         return;
     }
-    ggml_backend_buffer_free(opt_ctx->buf_static);
+    for (auto buf : opt_ctx->buf_statics) {
+        ggml_backend_buffer_free(buf);
+    }
     ggml_backend_buffer_free(opt_ctx->buf_cpu);
     ggml_free(opt_ctx->ctx_static);
     ggml_free(opt_ctx->ctx_cpu);
