@@ -61,11 +61,12 @@ q/k/v/output and ffn gate/up/down targets. The trained adapter is saved
 to `--output` as a LoRA GGUF (load it with `--lora`). Adapter tensors are
 F32, so they train on CPU and CUDA regardless of the base dtype.
 
-Note: BF16/F16 full-parameter training is now marked as trainable too,
-but the BF16 backward paths for weight gradients (e.g. `MUL_MAT_BACK`
-with a BF16 weight) are not fully supported yet, so `--ft-master bf16`
-full FT can abort in `ggml_build_backward_expand`. QLoRA and F32 full FT
-work; BF16 full FT needs those backward ops.
+BF16 full-parameter training works: `ggml_build_backward_expand` accepts
+BF16 sources, the CPU/CUDA `OPT_STEP_*` kernels handle BF16 weights with
+F32 or BF16 grads, and the CPU `OUT_PROD` kernel handles BF16 inputs
+(the CPU opt-step kernels compute per-tensor strides correctly for
+mixed-dtype weight/momenta). Verified on CPU and CUDA: BF16 full FT
+learns (loss 5.8 -> 1.48 on a tiny model) about as well as F32.
 
 ## Examples
 
@@ -85,3 +86,19 @@ llama-ft --ft-mode qad-nvfp4 --model base.gguf --file train.txt \
 # Validate config/placement without training
 llama-ft --ft-mode qad-nvfp4 --model base.gguf --ft-dry-run
 ```
+
+## JSONL Q/A datasets
+
+`--ft-jsonl FILE` is an alternative to `--file` for plain text. Each line
+is a JSON object; the first matching shape wins:
+
+- `{"messages": [{"role": "user", "content": ...}, {"role": "assistant", "content": ...}]}` — rendered with the model's chat template
+- `{"prompt": ..., "completion": ...}`
+- `{"question": ..., "answer": ...}`
+- `{"instruction": ..., "output": ...}` / `{"input": ..., "output": ...}`
+- `{"text": ...}` — unmasked, like `--file`
+
+Each record becomes one datapoint (padded to `-c`); only the
+completion/answer tokens carry labels — prompt tokens are masked
+(`labels_sparse = -1`). Records longer than `-c` are skipped. `--file`
+text training is unchanged.

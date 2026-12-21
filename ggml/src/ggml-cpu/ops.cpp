@@ -12744,11 +12744,10 @@ static void ggml_compute_forward_opt_step_adamw_generic(
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
         const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
-        const size_t offset = i03*nb03 + i02*nb02 + i01*nb01;
-        void *       wdata = (char *) src0->data        + offset;
-        const void * gdata = (const char *) src0_grad->data   + offset;
-        float *      m     = (float *) ((char *) src0_grad_m->data + offset);
-        float *      v     = (float *) ((char *) src0_grad_v->data + offset);
+        void *       wdata = (char *) src0->data        + (i03*nb03 + i02*nb02 + i01*nb01);
+        const void * gdata = (const char *) src0_grad->data   + (i03*src0_grad->nb[3] + i02*src0_grad->nb[2] + i01*src0_grad->nb[1]);
+        float *      m     = (float *) ((char *) src0_grad_m->data + (i03*src0_grad_m->nb[3] + i02*src0_grad_m->nb[2] + i01*src0_grad_m->nb[1]));
+        float *      v     = (float *) ((char *) src0_grad_v->data + (i03*src0_grad_v->nb[3] + i02*src0_grad_v->nb[2] + i01*src0_grad_v->nb[1]));
         if (src0->type == GGML_TYPE_F32) std::memcpy(wf.data(), wdata, (size_t) ne00 * sizeof(float));
         else wt->to_float(wdata, wf.data(), ne00);
         if (src0_grad->type == GGML_TYPE_F32) std::memcpy(gf.data(), gdata, (size_t) ne00 * sizeof(float));
@@ -12814,9 +12813,8 @@ static void ggml_compute_forward_opt_step_sgd_generic(const ggml_compute_params 
         const int64_t i03 = ir / (ne02 * ne01);
         const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
         const int64_t i01 = (ir - i03 * ne02 * ne01 - i02 * ne01);
-        const size_t offset = i03 * nb03 + i02 * nb02 + i01 * nb01;
-        void *       wdata = (char *) src0->data + offset;
-        const void * gdata = (const char *) src0_grad->data + offset;
+        void *       wdata = (char *) src0->data + (i03 * nb03 + i02 * nb02 + i01 * nb01);
+        const void * gdata = (const char *) src0_grad->data + (i03 * src0_grad->nb[3] + i02 * src0_grad->nb[2] + i01 * src0_grad->nb[1]);
         if (src0->type == GGML_TYPE_F32) std::memcpy(wf.data(), wdata, (size_t) ne00 * sizeof(float));
         else wt->to_float(wdata, wf.data(), ne00);
         if (src0_grad->type == GGML_TYPE_F32) std::memcpy(gf.data(), gdata, (size_t) ne00 * sizeof(float));

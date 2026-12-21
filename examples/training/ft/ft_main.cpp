@@ -19,6 +19,7 @@
 #include "log.h"
 #include "llama.h"
 #include "ft_config.h"
+#include "ft_jsonl.h"
 #include "ft_lora.h"
 #include "ft_master.h"
 #include "ft_qad.h"
@@ -126,9 +127,16 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
-    if (tokens.empty()) { LOG_ERR("ft: no training tokens (use --file)\n"); return 1; }
-    ggml_opt_dataset_t dataset = common_opt_dataset_init(ctx, tokens, llama_n_ctx(ctx) / 2);
+    ggml_opt_dataset_t dataset = nullptr;
+    if (!params.ft_jsonl.empty()) {
+        std::string err;
+        dataset = ft::build_jsonl_dataset(ctx, params, params.ft_jsonl, err);
+        if (!dataset) { LOG_ERR("ft: %s\n", err.c_str()); return 1; }
+    } else {
+        std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
+        if (tokens.empty()) { LOG_ERR("ft: no training tokens (use --file or --ft-jsonl)\n"); return 1; }
+        dataset = common_opt_dataset_init(ctx, tokens, llama_n_ctx(ctx) / 2);
+    }
 
     struct llama_opt_params lopt_params {
         /*n_ctx_train =*/ 0,

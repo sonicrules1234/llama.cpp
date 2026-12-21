@@ -833,6 +833,7 @@ struct common_params {
     // llama-ft finetuning framework params
     std::string ft_mode         = "sft"; // sft, qad-nvfp4, dflash2, qlora
     std::string ft_master        = "bf16"; // bf16 or f32 master weights
+    std::string ft_jsonl         = "";    // JSONL Q/A dataset (alternative to --file)
     std::string ft_device_plan  = "";    // e.g. CUDA0:8GiB,CUDA1:8GiB,CPU:16GiB,RPC:host:50052:8GiB
     std::string ft_target       = "";    // teacher/target model for dflash2
     std::string ft_export_quant = "";    // "", nvfp4, f16, bf16

@@ -4741,6 +4741,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg({"--ft-mode"}, "{sft,qad-nvfp4,dflash2,qlora}", "llama-ft training mode (default: sft)",
         [](common_params & params, const std::string & v) { params.ft_mode = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-jsonl"}, "FILE", "JSONL Q/A dataset (messages/prompt-completion/question-answer); prompt tokens are masked, alternative to --file",
+        [](common_params & params, const std::string & v) { params.ft_jsonl = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-master"}, "{bf16,f32}", "master weight dtype (default: bf16; optimizer state stays F32)",
         [](common_params & params, const std::string & v) { params.ft_master = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-device-plan"}, "PLAN", "device memory plan, e.g. CUDA0:8GiB,CPU:16GiB,RPC:host:50052:8GiB (default: auto from --dev/--rpc/--ngl)",
