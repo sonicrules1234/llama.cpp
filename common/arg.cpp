@@ -4739,6 +4739,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg({"--ft-mode"}, "{sft,qad-nvfp4,dflash2,qlora}", "llama-ft training mode (default: sft)",
+        [](common_params & params, const std::string & v) { params.ft_mode = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-master"}, "{bf16,f32}", "master weight dtype (default: bf16; optimizer state stays F32)",
+        [](common_params & params, const std::string & v) { params.ft_master = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-device-plan"}, "PLAN", "device memory plan, e.g. CUDA0:8GiB,CPU:16GiB,RPC:host:50052:8GiB (default: auto from --dev/--rpc/--ngl)",
+        [](common_params & params, const std::string & v) { params.ft_device_plan = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-target"}, "FILE", "teacher/target model for dflash2 training",
+        [](common_params & params, const std::string & v) { params.ft_target = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-export-quant"}, "{,nvfp4,f16,bf16}", "quantize exported model",
+        [](common_params & params, const std::string & v) { params.ft_export_quant = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-qad-every"}, "N", "apply NVFP4 quantize-dequantize every N epochs in qad-nvfp4 mode",
+        [](common_params & params, int v) { params.ft_qad_every = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-lora-rank"}, "N", "LoRA rank for qlora mode",
+        [](common_params & params, int v) { params.ft_lora_rank = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-lora-alpha"}, "A", "LoRA alpha for qlora mode",
+        [](common_params & params, const std::string & v) { params.ft_lora_alpha = std::stof(v); }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-allow-draft-only"}, "allow dflash2 training without a target model",
+        [](common_params & params) { params.ft_allow_draft_only = true; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-dry-run"}, "validate config and device plan without training",
+        [](common_params & params) { params.ft_dry_run = true; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg(
         {"--check"},
         string_format("check rather than generate results (default: %s)", params.check ? "true" : "false"),

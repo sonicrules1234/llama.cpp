@@ -1,0 +1,77 @@
+# llama-ft finetuning framework
+
+`llama-ft` builds on `llama_opt` / `ggml_opt` (the same engine as
+`llama-finetune`) and adds mode, placement and export handling.
+
+## Placement: CUDA, CPU and RPC
+
+Placement is done by ggml's backend scheduler, not by this tool, so use the
+standard llama.cpp flags — they are what actually shard tensors, KV and
+optimizer-adjacent buffers across devices:
+
+```sh
+# multi-GPU
+llama-ft --model base.gguf --file train.txt -ngl 999 --dev CUDA0,CUDA1 --split-mode layer ...
+
+# CPU + RPC server (ggml-rpc-server -d CUDA0 -p 50052, etc.)
+llama-ft --model base.gguf --file train.txt -ngl 999 --dev CPU --rpc 127.0.0.1:50052 ...
+
+# CPU only: build without CUDA/RPC backends, or --dev CPU --ngl 0
+```
+
+`--ft-device-plan CUDA0:8GiB,CUDA1:8GiB,CPU:16GiB,RPC:host:50052:8GiB` is
+parsed and reported (and `--ft-dry-run` validates it) as an explicit record
+of intended budgets. It deliberately does not override `--dev/--rpc`:
+silently disagreeing with the scheduler would produce worse placement than
+letting ggml decide.
+
+Optimizer state (AdamW moments) is F32 and lives in `ggml_opt`'s static
+context; it is not sharded in this version. That is the main reason very
+large full-parameter runs still want most weights on GPU.
+
+## Modes
+
+### `sft` (default)
+Full-parameter training on a BF16 master by default (`--ft-master bf16`; use `--ft-master f32` for an FP32 master). The loaded model is converted in place to the master dtype; optimizer state (AdamW grads/m/v) stays F32, so BF16 halves weight memory but not optimizer memory. BF16 weights require the BF16-capable `OPT_STEP_ADAMW`/`OPT_STEP_SGD` and `OUT_PROD` kernels added in `ggml/src/ggml-cpu/ops.cpp` and `ggml/src/ggml-cuda/opt-step-*.cu` -- stock `llama-finetune` aborts on BF16 weights. Output is saved with
+`llama_model_save_to_file`; use `llama-quantize` afterwards if you want a
+quantized copy.
+
+### `qad-nvfp4`
+Same training loop, plus after every `--ft-qad-every` epochs the 2D weights are round-tripped through `GGML_TYPE_NVFP4` (quantize -> dequantize) via `ggml_backend_tensor_get/set`, so the master stays on the NVFP4 grid. Works on BF16 (default) and F32 masters. This is *proximal* QAD: the forward/backward pass still runs on the master and gradients do not flow through the quantizer (no STE fake-quant node in the graph yet — that is the next step for true QAD). Do not load an already-NVFP4 model, as quantized tensors are
+skipped.
+
+### `dflash2`
+Trains a `general.architecture = dflash` draft model on the same corpus
+(CE via `llama_opt`). `--ft-target <teacher.gguf>` is accepted and
+validated, but teacher hidden-state / KV distillation is not yet wired:
+the draft graph's context injection comes from the target at inference
+time, and `llama_opt` trains a single model. `--ft-allow-draft-only`
+permits draft-only CE training. Do not expect acceptance-rate gains from
+draft-only training on its own; it is a bootstrap for the distillation
+step, not a substitute.
+
+### `qlora`
+Planned, not wired. LoRA adapter tensors live outside `llama_model`
+(`llama-adapter.cpp`), so `llama_opt`'s param filter cannot update them.
+The mode is refused with an explanation instead of silently training full
+weights. The intended design is: frozen quantized base + trainable
+`lora_a`/`lora_b` in a separate `ggml_opt` pass over the adapter tensors.
+
+## Examples
+
+```sh
+# NVFP4 QAD on two GPUs, then quantize the master for deployment
+llama-ft --ft-mode qad-nvfp4 --model base.gguf --file train.txt \
+  -c 512 -b 512 -ub 512 -ngl 999 --dev CUDA0,CUDA1 --epochs 2 \
+  -o master-bf16.gguf
+llama-quantize master-bf16.gguf master-nvfp4.gguf NVFP4
+
+# QAD with an RPC server holding part of the model
+ggml-rpc-server -d CUDA1 -p 50052 &
+llama-ft --ft-mode qad-nvfp4 --model base.gguf --file train.txt \
+  -c 512 -b 512 -ub 512 -ngl 999 --dev CUDA0 --rpc 127.0.0.1:50052 \
+  --ft-device-plan CUDA0:8GiB,RPC:127.0.0.1:50052:8GiB -o master-bf16.gguf
+
+# Validate config/placement without training
+llama-ft --ft-mode qad-nvfp4 --model base.gguf --ft-dry-run
+```

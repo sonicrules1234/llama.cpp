@@ -3316,6 +3316,17 @@ void llama_model_free(llama_model * model) {
     delete model;
 }
 
+size_t llama_model_tensor_count(const llama_model * model) {
+    return model->tensors_by_name.size();
+}
+
+struct ggml_tensor * llama_model_get_tensor(const llama_model * model, size_t idx) {
+    if (idx >= model->tensors_by_name.size()) {
+        return nullptr;
+    }
+    return model->tensors_by_name[idx].second;
+}
+
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
 }

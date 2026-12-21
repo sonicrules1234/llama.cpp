@@ -604,6 +604,10 @@ extern "C" {
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
+    // tensor enumeration for training tools (QAD, sharding reports); returns nullptr for out-of-range idx
+    LLAMA_API size_t            llama_model_tensor_count(const struct llama_model * model);
+    LLAMA_API struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, size_t idx);
+
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);

@@ -4055,9 +4055,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
-            // the kernels read every input as F32
+            // weight (src0) and grad (src1) may be F32/BF16; momenta and params stay F32
             for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
-                if (op->src[i]->type != GGML_TYPE_F32) {
+                if (i < 2) {
+                    if (op->src[i]->type != GGML_TYPE_F32 && op->src[i]->type != GGML_TYPE_BF16) {
+                        return false;
+                    }
+                } else if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
             }

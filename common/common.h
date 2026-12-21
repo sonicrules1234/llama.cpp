@@ -829,6 +829,18 @@ struct common_params {
     std::string tts_speaker_text = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    // llama-ft finetuning framework params
+    std::string ft_mode         = "sft"; // sft, qad-nvfp4, dflash2, qlora
+    std::string ft_master        = "bf16"; // bf16 or f32 master weights
+    std::string ft_device_plan  = "";    // e.g. CUDA0:8GiB,CUDA1:8GiB,CPU:16GiB,RPC:host:50052:8GiB
+    std::string ft_target       = "";    // teacher/target model for dflash2
+    std::string ft_export_quant = "";    // "", nvfp4, f16, bf16
+    int         ft_qad_every    = 1;     // apply NVFP4 quantize-dequantize every N epochs
+    int         ft_lora_rank    = 16;
+    float       ft_lora_alpha   = 32.0f;
+    bool        ft_allow_draft_only = false;
+    bool        ft_dry_run      = false;
 };
 
 // call once at the start of a program if it uses libcommon

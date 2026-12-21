@@ -495,7 +495,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
         case GGML_OP_OUT_PROD:
             return (src0->type == GGML_TYPE_F32 ||
-                    ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3])) &&
+                    ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type)) && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3])) &&
                 src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_CONV_2D:
             return ggml_is_contiguous(op->src[0]) &&
@@ -574,11 +574,22 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-        case GGML_OP_OPT_STEP_ADAMW:
-        case GGML_OP_OPT_STEP_SGD:
             // the kernels read every input as F32
             for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+            }
+            return true;
+        case GGML_OP_OPT_STEP_ADAMW:
+        case GGML_OP_OPT_STEP_SGD:
+            // weight (src0) and grad (src1) may be F32/F16/BF16; momenta and params stay F32
+            for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
+                if (i < 2) {
+                    if (op->src[i]->type != GGML_TYPE_F32 && op->src[i]->type != GGML_TYPE_F16 && op->src[i]->type != GGML_TYPE_BF16) {
+                        return false;
+                    }
+                } else if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
             }

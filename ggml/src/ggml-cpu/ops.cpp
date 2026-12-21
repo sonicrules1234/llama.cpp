@@ -9,6 +9,8 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <cstring>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -858,12 +860,12 @@ static void ggml_compute_forward_add1_f16_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F16);
 
     GGML_ASSERT( nb0 == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -906,12 +908,12 @@ static void ggml_compute_forward_add1_f16_f16(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src1->type == GGML_TYPE_F16);
     GGML_ASSERT(dst->type  == GGML_TYPE_F16);
 
     GGML_ASSERT( nb0 == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -977,7 +979,8 @@ static void ggml_compute_forward_add1_q_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
-    float * wdata = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
+    std::vector<float> wdata_vec((size_t) ne0);
+    float * wdata = wdata_vec.data();
 
     for (int ir = ir0; ir < ir1; ++ir) {
         // src0 and dst are same shape => same indices
@@ -1794,7 +1797,7 @@ static void ggml_compute_forward_repeat_f16(
 
     // TODO: support for transposed / permuted tensors
     GGML_ASSERT(nb0  == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
 
     // TODO: maybe this is not optimal?
     for                         (int i3 = 0; i3 < nr3;  i3++) {
@@ -4930,7 +4933,8 @@ static void ggml_compute_forward_out_prod_q_f32(
     //       for i0:
     //         dst[i0,i1,i2,i3] += src0[i0,i01,i2,i3] * src1[i1,i01,i2,i3]
 
-    float * wdata = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
+    std::vector<float> wdata_vec((size_t) ne0);
+    float * wdata = wdata_vec.data();
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         // dst indices
@@ -4958,7 +4962,7 @@ static void ggml_compute_forward_out_prod_q_f32(
     }
 }
 
-static void ggml_compute_forward_out_prod_f16_f32(
+static void ggml_compute_forward_out_prod_half_f32(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
 
@@ -4970,7 +4974,7 @@ static void ggml_compute_forward_out_prod_f16_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
@@ -4979,7 +4983,7 @@ static void ggml_compute_forward_out_prod_f16_f32(
     GGML_ASSERT(ne2  == ne12);
     GGML_ASSERT(ne3  == ne13);
 
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb0  == sizeof(float));
 
     GGML_ASSERT(ne0 == ne00);
@@ -4997,7 +5001,8 @@ static void ggml_compute_forward_out_prod_f16_f32(
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    float * wdata = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
+    std::vector<float> wdata_vec((size_t) ne0);
+    float * wdata = wdata_vec.data();
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i3 = ir/(ne2*ne1);
@@ -5014,9 +5019,9 @@ static void ggml_compute_forward_out_prod_f16_f32(
 
         for (int64_t i01 = 0; i01 < ne01; ++i01) {
             const int64_t i11 = i01;
-            ggml_fp16_t * s0 = (ggml_fp16_t *) ((char *) src0->data + (i01*nb01 + i02*nb02 + i03*nb03));
+            const void * s0 = (const char *) src0->data + (i01*nb01 + i02*nb02 + i03*nb03);
             float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
-            ggml_fp16_to_fp32_row(s0, wdata, ne0);
+            ggml_get_type_traits(src0->type)->to_float(s0, wdata, ne0);
             ggml_vec_mad_f32(ne0, d, wdata, *s1);
         }
     }
@@ -5060,8 +5065,9 @@ void ggml_compute_forward_out_prod(
                 ggml_compute_forward_out_prod_q_f32(params, dst);
             } break;
         case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
             {
-                ggml_compute_forward_out_prod_f16_f32(params, dst);
+                ggml_compute_forward_out_prod_half_f32(params, dst);
             } break;
         case GGML_TYPE_F32:
             {
@@ -6690,7 +6696,7 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
@@ -6699,7 +6705,7 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
 
     if (ith == 0) {
@@ -12692,7 +12698,7 @@ void ggml_compute_forward_cross_entropy_loss_back(
     }
 }
 
-static void ggml_compute_forward_opt_step_adamw_f32(
+static void ggml_compute_forward_opt_step_adamw_generic(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
@@ -12713,17 +12719,15 @@ static void ggml_compute_forward_opt_step_adamw_f32(
     const int nr  = ggml_nrows(src0);
 
     GGML_TENSOR_UNARY_OP_LOCALS
-    GGML_ASSERT(nb00 == sizeof(float));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
+    GGML_ASSERT(src0_grad->nb[0] == ggml_type_size(src0_grad->type));
+    GGML_ASSERT(src0_grad_m->type == GGML_TYPE_F32 && src0_grad_v->type == GGML_TYPE_F32);
 
-    // rows per thread
     const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
     const float * adamw_params_ptr = ggml_get_data_f32(adamw_params);
-
     const float alpha  = adamw_params_ptr[0];
     const float beta1  = adamw_params_ptr[1];
     const float beta2  = adamw_params_ptr[2];
@@ -12732,30 +12736,32 @@ static void ggml_compute_forward_opt_step_adamw_f32(
     const float beta1h = adamw_params_ptr[5];
     const float beta2h = adamw_params_ptr[6];
     const float keep   = 1.f - alpha * wd;
+
+    const auto * wt = ggml_get_type_traits(src0->type);
+    const auto * gt = ggml_get_type_traits(src0_grad->type);
+    std::vector<float> wf((size_t) ne00), gf((size_t) ne00);
     for (int ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
         const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
-
         const size_t offset = i03*nb03 + i02*nb02 + i01*nb01;
-
-        float       * w = (float       *) ((char       *) src0->data        + offset); // weight
-        const float * g = (const float *) ((const char *) src0_grad->data   + offset); // grad
-        float       * m = (float       *) ((char       *) src0_grad_m->data + offset);
-        float       * v = (float       *) ((char       *) src0_grad_v->data + offset);
-
+        void *       wdata = (char *) src0->data        + offset;
+        const void * gdata = (const char *) src0_grad->data   + offset;
+        float *      m     = (float *) ((char *) src0_grad_m->data + offset);
+        float *      v     = (float *) ((char *) src0_grad_v->data + offset);
+        if (src0->type == GGML_TYPE_F32) std::memcpy(wf.data(), wdata, (size_t) ne00 * sizeof(float));
+        else wt->to_float(wdata, wf.data(), ne00);
+        if (src0_grad->type == GGML_TYPE_F32) std::memcpy(gf.data(), gdata, (size_t) ne00 * sizeof(float));
+        else gt->to_float(gdata, gf.data(), ne00);
         for (int i00 = 0; i00 < ne00; ++i00) {
-            m[i00] = m[i00]*beta1 +        g[i00]*(1.0f - beta1);
-            v[i00] = v[i00]*beta2 + g[i00]*g[i00]*(1.0f - beta2);
-
-            const float mh =       m[i00]*beta1h;
+            m[i00] = m[i00]*beta1 +        gf[i00]*(1.0f - beta1);
+            v[i00] = v[i00]*beta2 + gf[i00]*gf[i00]*(1.0f - beta2);
+            const float mh = m[i00]*beta1h;
             const float vh = sqrtf(v[i00]*beta2h) + eps;
-
-            // The weight decay is applied independently of the Adam momenta m and v.
-            // This is NOT equivalent to l2 regularization that adds w[i00]*w[i00] to the loss.
-            // See: https://arxiv.org/pdf/1711.05101v3.pdf
-            w[i00] = w[i00] * keep - alpha * mh / vh;
+            wf[i00] = wf[i00] * keep - alpha * mh / vh;
         }
+        if (src0->type == GGML_TYPE_F32) std::memcpy(wdata, wf.data(), (size_t) ne00 * sizeof(float));
+        else wt->from_float_ref(wf.data(), wdata, ne00);
     }
 }
 
@@ -12767,17 +12773,16 @@ void ggml_compute_forward_opt_step_adamw(
 
     switch (src0->type) {
         case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_opt_step_adamw_f32(params, dst);
-            } break;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            ggml_compute_forward_opt_step_adamw_generic(params, dst);
+            break;
         default:
-            {
-                GGML_ABORT("fatal error");
-            }
+            GGML_ABORT("fatal error");
     }
 }
 
-static void ggml_compute_forward_opt_step_sgd_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+static void ggml_compute_forward_opt_step_sgd_generic(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0       = dst->src[0];
     const ggml_tensor * src0_grad  = dst->src[1];
     const ggml_tensor * sgd_params = dst->src[2];
@@ -12791,33 +12796,34 @@ static void ggml_compute_forward_opt_step_sgd_f32(const ggml_compute_params * pa
     const int nr = ggml_nrows(src0);
 
     GGML_TENSOR_UNARY_OP_LOCALS
-    GGML_ASSERT(nb00 == sizeof(float));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
+    GGML_ASSERT(src0_grad->nb[0] == ggml_type_size(src0_grad->type));
 
-    // rows per thread
     const int dr = (nr + nth - 1) / nth;
-
-    // row range for this thread
-    const int ir0 = dr * ith;
+    const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
-    // using adamw param subset we care about - alpha, wd - could have a separate struct
     const float * sgd_params_ptr   = ggml_get_data_f32(sgd_params);
     const float   alpha            = sgd_params_ptr[0];
     const float   keep             = 1.f - alpha * sgd_params_ptr[1];
 
+    const auto * wt = ggml_get_type_traits(src0->type);
+    const auto * gt = ggml_get_type_traits(src0_grad->type);
+    std::vector<float> wf((size_t) ne00), gf((size_t) ne00);
     for (int ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir / (ne02 * ne01);
         const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
         const int64_t i01 = (ir - i03 * ne02 * ne01 - i02 * ne01);
-
         const size_t offset = i03 * nb03 + i02 * nb02 + i01 * nb01;
-
-        float *       w = (float *) ((char *) src0->data + offset);                   // weight
-        const float * g = (const float *) ((const char *) src0_grad->data + offset);  // grad
-
-        for (int i00 = 0; i00 < ne00; ++i00) {
-            w[i00] = w[i00] * keep - alpha * g[i00];
-        }
+        void *       wdata = (char *) src0->data + offset;
+        const void * gdata = (const char *) src0_grad->data + offset;
+        if (src0->type == GGML_TYPE_F32) std::memcpy(wf.data(), wdata, (size_t) ne00 * sizeof(float));
+        else wt->to_float(wdata, wf.data(), ne00);
+        if (src0_grad->type == GGML_TYPE_F32) std::memcpy(gf.data(), gdata, (size_t) ne00 * sizeof(float));
+        else gt->to_float(gdata, gf.data(), ne00);
+        for (int i00 = 0; i00 < ne00; ++i00) wf[i00] = wf[i00] * keep - alpha * gf[i00];
+        if (src0->type == GGML_TYPE_F32) std::memcpy(wdata, wf.data(), (size_t) ne00 * sizeof(float));
+        else wt->from_float_ref(wf.data(), wdata, ne00);
     }
 }
 
@@ -12826,14 +12832,12 @@ void ggml_compute_forward_opt_step_sgd(const ggml_compute_params * params, ggml_
 
     switch (src0->type) {
         case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_opt_step_sgd_f32(params, dst);
-            }
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            ggml_compute_forward_opt_step_sgd_generic(params, dst);
             break;
         default:
-            {
-                GGML_ABORT("fatal error - sgd is F32 only");
-            }
+            GGML_ABORT("fatal error - sgd is F32 only");
     }
 }
 
