@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -473,6 +474,10 @@ private:
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
+    enum ggml_type     fake_quant_type = GGML_TYPE_COUNT; // QAD: quantize params in the forward pass (STE)
+    // per-tensor shadow of the master weights used by fake-quant (keyed by tensor pointer)
+    std::unordered_map<struct ggml_tensor *, std::vector<uint8_t>> fq_master;
+    std::unordered_map<struct ggml_tensor *, std::vector<uint8_t>> fq_dequant;
 
     ggml_threadpool_t threadpool       = nullptr;
     ggml_threadpool_t threadpool_batch = nullptr;

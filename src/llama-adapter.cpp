@@ -342,6 +342,20 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
+        // With several device backends, optimizer state lives on the first backend, so an
+        // adapter tensor on another device cannot run its opt step there. Keep adapters on
+        // the CPU in that case (LoRA matmuls copy activations, but training stays correct).
+        size_t n_accel = 0;
+        for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+            if (ggml_backend_dev_type(ggml_backend_dev_get(di)) != GGML_BACKEND_DEVICE_TYPE_CPU) n_accel++;
+        }
+        if (n_accel > 1 && !ggml_backend_buft_is_host(buft)) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu_dev) {
+                buft = ggml_backend_dev_buffer_type(cpu_dev);
+            }
+        }
+
         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
         for (auto & ex : buft_extra) {
             if (ex == buft) {
