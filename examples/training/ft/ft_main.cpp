@@ -22,7 +22,6 @@
 #include "ft_jsonl.h"
 #include "ft_lora.h"
 #include "ft_master.h"
-#include "ft_qad.h"
 
 #include <clocale>
 #include <cstdio>
@@ -69,7 +68,7 @@ int main(int argc, char ** argv) {
     }
     LOG_INF("%s\n", ft::describe_plan(cfg).c_str());
     if (cfg.mode == ft::Mode::QAD_NVFP4) {
-        LOG_INF("ft: proximal NVFP4 QAD: master weights projected onto the NVFP4 grid every %d epoch(s); forward/backward stay on the master dtype\n", cfg.qad_every);
+        LOG_INF("ft: NVFP4 QAD with straight-through estimator: forward uses dequant(quant(w)), gradients flow to the master weights\n");
     }
     if (cfg.mode == ft::Mode::DFLASH2) {
         LOG_INF("ft: dflash2 draft training (draft-only CE unless --ft-target is used for validation; see README)\n");
@@ -146,6 +145,7 @@ int main(int argc, char ** argv) {
         /*get_opt_pars_ud =*/ &params.lr,
         /*optimizer_type =*/ params.optimizer,
         /*train_lora =*/ cfg.mode == ft::Mode::QLORA,
+        /*fake_quant_type =*/ cfg.mode == ft::Mode::QAD_NVFP4 ? GGML_TYPE_NVFP4 : GGML_TYPE_COUNT,
     };
     llama_opt_init(ctx, model, lopt_params);
     const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
@@ -157,10 +157,6 @@ int main(int argc, char ** argv) {
         llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split,
                         ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
         fprintf(stderr, "\n");
-        if (cfg.mode == ft::Mode::QAD_NVFP4 && (epoch % cfg.qad_every) == cfg.qad_every - 1) {
-            int64_t n_el = 0;
-            if (ft::qad_project_nvfp4(model, n_el) < 0) { LOG_ERR("ft: QAD projection failed\n"); return 1; }
-        }
         ggml_opt_result_reset(result_train);
         ggml_opt_result_reset(result_eval);
     }

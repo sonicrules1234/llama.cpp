@@ -37,8 +37,14 @@ Full-parameter training on a BF16 master by default (`--ft-master bf16`; use `--
 quantized copy.
 
 ### `qad-nvfp4`
-Same training loop, plus after every `--ft-qad-every` epochs the 2D weights are round-tripped through `GGML_TYPE_NVFP4` (quantize -> dequantize) via `ggml_backend_tensor_get/set`, so the master stays on the NVFP4 grid. Works on BF16 (default) and F32 masters. This is *proximal* QAD: the forward/backward pass still runs on the master and gradients do not flow through the quantizer (no STE fake-quant node in the graph yet — that is the next step for true QAD). Do not load an already-NVFP4 model, as quantized tensors are
-skipped.
+True QAD with a straight-through estimator: before every training eval,
+2D float params are replaced in place by `dequant(quant(w))` in
+`GGML_TYPE_NVFP4`, and after the eval the optimizer delta is folded back
+into the saved master (`master += updated - dequantized`). The forward
+pass therefore always sees NVFP4 weights, gradients flow to the master
+unchanged (STE), and the master keeps its sub-grid residual instead of
+being snapped to the grid. Works on BF16 (default) and F32 masters.
+Do not load an already-NVFP4 model, as quantized tensors are skipped.
 
 ### `dflash2`
 Trains a `general.architecture = dflash` draft model on the same corpus

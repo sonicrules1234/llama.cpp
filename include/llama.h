@@ -1779,6 +1779,8 @@ extern "C" {
         enum ggml_opt_optimizer_type optimizer_type;
 
         bool train_lora; // if true, only LoRA adapter a/b tensors are trainable (base model frozen)
+
+        enum ggml_type fake_quant_type; // QAD: quantize 2D float params in the forward pass with STE (GGML_TYPE_COUNT = off)
     };
 
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);

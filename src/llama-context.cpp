@@ -4667,6 +4667,7 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
+    fake_quant_type = lopt_params.fake_quant_type == GGML_TYPE_F32 ? GGML_TYPE_COUNT : lopt_params.fake_quant_type;
     opt_ctx = ggml_opt_init(opt_params);
 
     llama_opt_param_filter param_filter = lopt_params.param_filter;
@@ -4703,6 +4704,28 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
             }
         }
     }
+}
+
+// QAD fake-quant (STE): replace 2D float param leaves with dequant(quant(w))
+// before the eval, then fold the optimizer delta back into the master weights
+// after it. Forward always sees quantized weights; the master keeps the
+// sub-quantization residual, and gradients pass through unchanged (STE).
+static bool fq_eligible(ggml_tensor * t, enum ggml_type qt) {
+    if (!t || !(t->flags & GGML_TENSOR_FLAG_PARAM)) return false;
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) return false;
+    if (t->ne[2] != 1 || t->ne[3] != 1) return false; // 2D only
+    const auto * traits = ggml_get_type_traits(qt);
+    return traits && traits->from_float_ref && traits->to_float && t->ne[0] % traits->blck_size == 0;
+}
+
+static void fq_to_float(const ggml_tensor * t, const uint8_t * src, float * host, int64_t cols) {
+    if (t->type == GGML_TYPE_F32) std::memcpy(host, src, (size_t) cols * sizeof(float));
+    else ggml_get_type_traits(t->type)->to_float(src, host, cols);
+}
+
+static void fq_from_float(const ggml_tensor * t, const float * host, uint8_t * dst, int64_t cols) {
+    if (t->type == GGML_TYPE_F32) std::memcpy(dst, host, (size_t) cols * sizeof(float));
+    else ggml_get_type_traits(t->type)->from_float_ref(host, dst, cols);
 }
 
 void llama_context::opt_epoch_iter(
@@ -4810,7 +4833,52 @@ void llama_context::opt_epoch_iter(
                 }
             }
             copy_experts.reset();
+            // fake-quant (STE): quantize param leaves in place for the forward pass
+            std::vector<ggml_tensor *> fq_leaves;
+            if (train && fake_quant_type != GGML_TYPE_COUNT) {
+                const auto * qt = ggml_get_type_traits(fake_quant_type);
+                for (size_t ti = 0; ti < llama_model_tensor_count(&model); ++ti) {
+                    ggml_tensor * t = llama_model_get_tensor(&model, ti);
+                    if (!fq_eligible(t, fake_quant_type)) continue;
+                    fq_leaves.push_back(t);
+                    auto & master  = fq_master[t];
+                    auto & dequant = fq_dequant[t];
+                    if (master.size() != (size_t) ggml_nbytes(t)) master.resize((size_t) ggml_nbytes(t));
+                    if (dequant.size() != (size_t) ggml_nbytes(t)) dequant.resize((size_t) ggml_nbytes(t));
+                    ggml_backend_tensor_get(t, master.data(), 0, ggml_nbytes(t));
+                    const int64_t rows = t->ne[1], cols = t->ne[0];
+                    std::vector<float> host((size_t) cols), deq((size_t) cols);
+                    std::vector<uint8_t> qbuf((size_t) ggml_row_size(fake_quant_type, cols));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        fq_to_float(t, master.data() + (size_t)(r * ggml_row_size(t->type, cols)), host.data(), cols);
+                        qt->from_float_ref(host.data(), qbuf.data(), cols);
+                        qt->to_float(qbuf.data(), deq.data(), cols);
+                        fq_from_float(t, deq.data(), dequant.data() + (size_t)(r * ggml_row_size(t->type, cols)), cols);
+                    }
+                    ggml_backend_tensor_set(t, dequant.data(), 0, ggml_nbytes(t));
+                }
+            }
             ggml_opt_eval(opt_ctx, result);
+            // restore master = master + (updated dequantized - dequantized), preserving the residual
+            if (train && fake_quant_type != GGML_TYPE_COUNT) {
+                for (ggml_tensor * t : fq_leaves) {
+                    auto & master  = fq_master[t];
+                    auto & dequant = fq_dequant[t];
+                    std::vector<uint8_t> updated((size_t) ggml_nbytes(t));
+                    ggml_backend_tensor_get(t, updated.data(), 0, ggml_nbytes(t));
+                    const int64_t rows = t->ne[1], cols = t->ne[0];
+                    std::vector<float> mf((size_t) cols), df((size_t) cols), uf((size_t) cols);
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const size_t off = (size_t)(r * ggml_row_size(t->type, cols));
+                        fq_to_float(t, master.data() + off, mf.data(), cols);
+                        fq_to_float(t, dequant.data() + off, df.data(), cols);
+                        fq_to_float(t, updated.data() + off, uf.data(), cols);
+                        for (int64_t c = 0; c < cols; ++c) mf[c] += uf[c] - df[c];
+                        fq_from_float(t, mf.data(), master.data() + off, cols);
+                    }
+                    ggml_backend_tensor_set(t, master.data(), 0, ggml_nbytes(t));
+                }
+            }
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
