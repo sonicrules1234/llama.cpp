@@ -188,6 +188,9 @@ extern "C" {
     // do forward pass, increment result if not NULL, do backward pass if allocated
     GGML_API void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result);
 
+    // debug: scan the backward graph's grad tensors for non-finite values, print first few
+    GGML_API void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx);
+
     // ############################################################################
     // ## The high-level functions start here. They do not depend on any private ##
     // ## functions or structs and can be copied to and adapted for user code.   ##

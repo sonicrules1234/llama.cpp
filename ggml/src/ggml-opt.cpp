@@ -820,6 +820,74 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
     opt_ctx->eval_ready = true;
 }
 
+void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
+    struct ggml_cgraph * g = opt_ctx->gb_opt ? opt_ctx->gb_opt : opt_ctx->gb_grad;
+    if (!g) return;
+    // grad_accs live in ctx_static (not reused by the graph scheduler): reliable after eval
+    for (size_t i = 0; i < opt_ctx->grad_accs.size(); ++i) {
+        struct ggml_tensor * acc = opt_ctx->grad_accs[i];
+        if (!acc || acc->type != GGML_TYPE_F32 || !acc->data) continue;
+        const float * v = (const float *) acc->data;
+        for (int64_t k = 0; k < ggml_nelements(acc); ++k) {
+            if (!std::isfinite(v[k])) {
+                fprintf(stderr, "FT_DEBUG_GRAD: grad_acc[%zu] for node %s (%s) [%lld] = %g\n",
+                        i, opt_ctx->gf ? opt_ctx->gf->nodes[i]->name : "?", ggml_op_name(opt_ctx->gf->nodes[i]->op),
+                        (long long) k, (double) v[k]);
+                break;
+            }
+        }
+    }
+    // find the first (highest-index) forward node with a non-finite grad, then
+    // report which backward node produces that grad tensor
+    for (int i = g->n_nodes - 1; i >= 0; --i) {
+        struct ggml_tensor * grad = ggml_graph_get_grad(g, g->nodes[i]);
+        if (!grad || grad->type != GGML_TYPE_F32 || !grad->data) continue;
+        const float * v = (const float *) grad->data;
+        bool bad = false;
+        for (int64_t k = 0; k < ggml_nelements(grad); ++k) {
+            if (!std::isfinite(v[k])) { bad = true; break; }
+        }
+        if (!bad) continue;
+        for (int64_t k = 0; k < ggml_nelements(grad); ++k) {
+            if (!std::isfinite(v[k])) {
+                fprintf(stderr, "FT_DEBUG_GRAD: first bad grad: node %d (%s, %s) grad=%p first_bad[%lld]=%g\n",
+                        i, g->nodes[i]->name, ggml_op_name(g->nodes[i]->op), (void *) grad, (long long) k, (double) v[k]);
+                break;
+            }
+        }
+        fprintf(stderr, "FT_DEBUG_GRAD:   grad tensor op=%s type=%s ne=[%lld,%lld,%lld,%lld]\n",
+                ggml_op_name(grad->op), ggml_type_name(grad->type),
+                (long long) grad->ne[0], (long long) grad->ne[1], (long long) grad->ne[2], (long long) grad->ne[3]);
+        for (int s = 0; s < GGML_MAX_SRC && grad->src[s]; ++s) {
+            fprintf(stderr, "FT_DEBUG_GRAD:     grad src[%d] = %s (%s, %s)\n", s,
+                    grad->src[s]->name, ggml_op_name(grad->src[s]->op), ggml_type_name(grad->src[s]->type));
+        }
+        if (i + 1 < g->n_nodes) {
+            struct ggml_tensor * gnext = ggml_graph_get_grad(g, g->nodes[i + 1]);
+            if (gnext && gnext->type == GGML_TYPE_F32 && gnext->data) {
+                const float * vn = (const float *) gnext->data;
+                bool badn = false;
+                for (int64_t k = 0; k < ggml_nelements(gnext); ++k) if (!std::isfinite(vn[k])) { badn = true; break; }
+                fprintf(stderr, "FT_DEBUG_GRAD:   next node %d (%s, %s) grad finite=%d\n",
+                        i + 1, g->nodes[i + 1]->name, ggml_op_name(g->nodes[i + 1]->op), badn ? 0 : 1);
+            }
+        }
+        for (int j = 0; j < g->n_nodes; ++j) {
+            if (g->nodes[j] == grad) {
+                fprintf(stderr, "FT_DEBUG_GRAD:   produced by backward node %d (%s, %s)\n",
+                        j, g->nodes[j]->name, ggml_op_name(g->nodes[j]->op));
+                for (int s = 0; s < GGML_MAX_SRC && g->nodes[j]->src[s]; ++s) {
+                    fprintf(stderr, "FT_DEBUG_GRAD:     src[%d] = %s (%s, %s)\n", s,
+                            g->nodes[j]->src[s]->name, ggml_op_name(g->nodes[j]->src[s]->op),
+                            ggml_type_name(g->nodes[j]->src[s]->type));
+                }
+                break;
+            }
+        }
+        break;
+    }
+}
+
 void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     GGML_ASSERT(opt_ctx->eval_ready);
     if (opt_ctx->allocated_graph == opt_ctx->gb_opt) {
@@ -863,6 +931,9 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     }
 
     ggml_backend_sched_graph_compute(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy);
+    if (std::getenv("FT_DEBUG_NAN")) {
+        ggml_opt_debug_check_grads(opt_ctx);
+    }
     opt_ctx->iter += opt_ctx->allocated_graph == opt_ctx->gb_opt;
     opt_ctx->opt_i = (opt_ctx->opt_i + 1) % opt_ctx->opt_period;
 
