@@ -823,16 +823,19 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
 void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
     struct ggml_cgraph * g = opt_ctx->gb_opt ? opt_ctx->gb_opt : opt_ctx->gb_grad;
     if (!g) return;
-    // grad_accs live in ctx_static (not reused by the graph scheduler): reliable after eval
+    // grad_accs live in ctx_static (not reused by the graph scheduler): reliable after eval.
+    // only host buffers are safe to read directly; device accumulators are skipped.
     for (size_t i = 0; i < opt_ctx->grad_accs.size(); ++i) {
         struct ggml_tensor * acc = opt_ctx->grad_accs[i];
-        if (!acc || acc->type != GGML_TYPE_F32 || !acc->data) continue;
+        if (!acc || acc->type != GGML_TYPE_F32 || !acc->data || !acc->buffer) continue;
+        if (!ggml_backend_buffer_is_host(acc->buffer)) continue;
         const float * v = (const float *) acc->data;
         for (int64_t k = 0; k < ggml_nelements(acc); ++k) {
             if (!std::isfinite(v[k])) {
+                const char * nm  = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? opt_ctx->gf->nodes[i]->name : "?";
+                const char * opn = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? ggml_op_name(opt_ctx->gf->nodes[i]->op) : "?";
                 fprintf(stderr, "FT_DEBUG_GRAD: grad_acc[%zu] for node %s (%s) [%lld] = %g\n",
-                        i, opt_ctx->gf ? opt_ctx->gf->nodes[i]->name : "?", ggml_op_name(opt_ctx->gf->nodes[i]->op),
-                        (long long) k, (double) v[k]);
+                        i, nm, opn, (long long) k, (double) v[k]);
                 break;
             }
         }
@@ -841,7 +844,8 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
     // report which backward node produces that grad tensor
     for (int i = g->n_nodes - 1; i >= 0; --i) {
         struct ggml_tensor * grad = ggml_graph_get_grad(g, g->nodes[i]);
-        if (!grad || grad->type != GGML_TYPE_F32 || !grad->data) continue;
+        if (!grad || grad->type != GGML_TYPE_F32 || !grad->data || !grad->buffer) continue;
+        if (!ggml_backend_buffer_is_host(grad->buffer)) continue;
         const float * v = (const float *) grad->data;
         bool bad = false;
         for (int64_t k = 0; k < ggml_nelements(grad); ++k) {
@@ -864,7 +868,7 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
         }
         if (i + 1 < g->n_nodes) {
             struct ggml_tensor * gnext = ggml_graph_get_grad(g, g->nodes[i + 1]);
-            if (gnext && gnext->type == GGML_TYPE_F32 && gnext->data) {
+            if (gnext && gnext->type == GGML_TYPE_F32 && gnext->data && gnext->buffer && ggml_backend_buffer_is_host(gnext->buffer)) {
                 const float * vn = (const float *) gnext->data;
                 bool badn = false;
                 for (int64_t k = 0; k < ggml_nelements(gnext); ++k) if (!std::isfinite(vn[k])) { badn = true; break; }
