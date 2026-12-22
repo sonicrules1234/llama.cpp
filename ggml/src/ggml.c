@@ -7192,6 +7192,17 @@ static void ggml_compute_backward(
             // src0.shape   [n,m,q1,r1]
             // src1.shape   [n,p,qq,rr]
 
+            // mul_mat_ext scales the output by src[2] (per output channel) and src[3] (scalar);
+            // fold both into grad before the OUT_PRODs below
+            if (tensor->src[2] || tensor->src[3]) {
+                if (tensor->src[2]) {
+                    grad = ggml_mul(ctx, grad, tensor->src[2]);
+                }
+                if (tensor->src[3]) {
+                    grad = ggml_mul(ctx, grad, tensor->src[3]);
+                }
+            }
+
             if (src0_needs_grads) {
                 GGML_ASSERT(grad->ne[2] == src1->ne[2]);
                 GGML_ASSERT(grad->ne[3] == src1->ne[3]);
