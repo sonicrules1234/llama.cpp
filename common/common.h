@@ -840,6 +840,7 @@ struct common_params {
     int         ft_qad_every    = 1;     // apply NVFP4 quantize-dequantize every N epochs
     int         ft_lora_rank    = 16;
     float       ft_lora_alpha   = 32.0f;
+    std::string ft_lora_targets = ""; // comma list: attn,ffn,all (default: all)
     bool        ft_allow_draft_only = false;
     bool        ft_dry_run      = false;
 };

@@ -4859,6 +4859,23 @@ void llama_context::opt_epoch_iter(
                 }
             }
             ggml_opt_eval(opt_ctx, result);
+            if (train && std::getenv("FT_DEBUG_NAN")) {
+                for (auto & kv : *loras) {
+                    for (auto & ab : kv.first->ab_map) {
+                        for (ggml_tensor * t : {ab.second.a, ab.second.b}) {
+                            if (!t) continue;
+                            std::vector<float> buf((size_t) ggml_nelements(t));
+                            ggml_backend_tensor_get(t, buf.data(), 0, (int64_t)(buf.size() * sizeof(float)));
+                            for (size_t k = 0; k < buf.size(); ++k) {
+                                if (!std::isfinite(buf[k])) {
+                                    fprintf(stderr, "FT_DEBUG_NAN: %s[%zu] = %g\n", t->name, k, (double) buf[k]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // restore master = master + (updated dequantized - dequantized), preserving the residual
             if (train && fake_quant_type != GGML_TYPE_COUNT) {
                 for (ggml_tensor * t : fq_leaves) {

@@ -13,14 +13,16 @@
 namespace ft {
 namespace {
 
-bool is_lora_target(const char * name) {
-    static const char * const suffixes[] = {
-        ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
-        ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight",
+bool is_lora_target(const char * name, const std::string & targets) {
+    struct { const char * suffix; const char * group; } const table[] = {
+        {".attn_q.weight", "attn"}, {".attn_k.weight", "attn"}, {".attn_v.weight", "attn"}, {".attn_output.weight", "attn"},
+        {".ffn_gate.weight", "ffn"}, {".ffn_up.weight", "ffn"}, {".ffn_down.weight", "ffn"},
     };
-    for (const char * s : suffixes) {
-        const size_t n = std::strlen(name), m = std::strlen(s);
-        if (n > m && std::strcmp(name + n - m, s) == 0) return true;
+    for (auto & e : table) {
+        const size_t n = std::strlen(name), m = std::strlen(e.suffix);
+        if (n > m && std::strcmp(name + n - m, e.suffix) == 0) {
+            return targets == "all" || targets.find(e.group) != std::string::npos;
+        }
     }
     return false;
 }
@@ -28,7 +30,7 @@ bool is_lora_target(const char * name) {
 } // namespace
 
 bool generate_lora_adapter_from_gguf(const std::string & base_path, const std::string & out_path,
-                                     int rank, float alpha) {
+                                     int rank, float alpha, const std::string & targets) {
     if (rank < 1) { LOG_ERR("ft_lora: rank must be >= 1\n"); return false; }
     struct ggml_context * ctx_init = nullptr;
     struct gguf_init_params params = {false, &ctx_init};
@@ -59,7 +61,7 @@ bool generate_lora_adapter_from_gguf(const std::string & base_path, const std::s
     int n_targets = 0;
     for (int i = 0; i < gguf_get_n_tensors(base); ++i) {
         const char * name = gguf_get_tensor_name(base, i);
-        if (!is_lora_target(name)) continue;
+        if (!is_lora_target(name, targets)) continue;
         const int64_t * ne = gguf_get_tensor_ne(base, i);
         const int64_t in_dim = ne[0];
         const int64_t out_dim = ne[1];

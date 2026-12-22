@@ -4753,6 +4753,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & v) { params.ft_export_quant = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-qad-every"}, "N", "apply NVFP4 quantize-dequantize every N epochs in qad-nvfp4 mode",
         [](common_params & params, int v) { params.ft_qad_every = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-lora-targets"}, "{attn,ffn,all}", "LoRA target groups for qlora mode (default: all)",
+        [](common_params & params, const std::string & v) { params.ft_lora_targets = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-lora-rank"}, "N", "LoRA rank for qlora mode",
         [](common_params & params, int v) { params.ft_lora_rank = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-lora-alpha"}, "A", "LoRA alpha for qlora mode",

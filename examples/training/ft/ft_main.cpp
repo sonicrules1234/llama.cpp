@@ -87,7 +87,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         std::string adapter_path = params.out_file + ".lora.gguf";
-        if (!ft::generate_lora_adapter_from_gguf(params.model.path, adapter_path, cfg.lora_rank, cfg.lora_alpha)) {
+        if (!ft::generate_lora_adapter_from_gguf(params.model.path, adapter_path, cfg.lora_rank, cfg.lora_alpha, params.ft_lora_targets.empty() ? "all" : params.ft_lora_targets)) {
             return 1;
         }
         params.lora_adapters.push_back({adapter_path, 1.0f, "", ""});

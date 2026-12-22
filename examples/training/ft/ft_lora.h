@@ -8,7 +8,7 @@ namespace ft {
 // matmul targets (attn q/k/v/output, ffn gate/up/down). The base model
 // itself is never modified. Returns true on success.
 bool generate_lora_adapter_from_gguf(const std::string & base_path, const std::string & out_path,
-                                     int rank, float alpha);
+                                     int rank, float alpha, const std::string & targets = "all");
 
 // Write a loaded (possibly trained) adapter back to a GGUF file, preserving
 // the base architecture and alpha from the adapter's metadata.
