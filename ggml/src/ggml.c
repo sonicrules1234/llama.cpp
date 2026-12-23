@@ -7462,25 +7462,6 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_WIN_PART:
         case GGML_OP_WIN_UNPART:
-        case GGML_OP_CONCAT: {
-            // Each input takes its slice of the gradient along the concat dimension. A hybrid
-            // layer concatenates the cached conv state (a leaf) with this ubatch's qkv, so the
-            // second slice is the one that carries a gradient back into the model.
-            const int dim = ggml_get_op_params_i32(tensor, 0);
-            size_t offset = 0;
-            for (int j = 0; j < 2; ++j) {
-                struct ggml_tensor * src = tensor->src[j];
-                const size_t isrc = j == 0 ? isrc0 : isrc1;
-                const bool needs  = j == 0 ? src0_needs_grads : src1_needs_grads;
-                if (needs) {
-                    struct ggml_tensor * slice = ggml_view_4d(ctx, grad,
-                            src->ne[0], src->ne[1], src->ne[2], src->ne[3],
-                            grad->nb[1], grad->nb[2], grad->nb[3], offset);
-                    ggml_add_or_set(ctx, cgraph, isrc, ggml_cont(ctx, slice));
-                }
-                offset += src->ne[dim] * grad->nb[dim];
-            }
-        } break;
         case GGML_OP_SSM_CONV: {
             // x[d, t, s] = sum_k sx[t + k, d, s] * c[k, d] (sx is time-major: ne0 = n_t + d_conv - 1).
             //   dc[k, d]     = sum_{t,s} dy[d, t, s] * sx[t + k, d, s]
@@ -7594,14 +7575,6 @@ static void ggml_compute_backward(
                 case GGML_UNARY_OP_EXP: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, tensor, grad));
-                    }
-                } break;
-                case GGML_UNARY_OP_SIGMOID: {
-                    // d sigmoid(x)/dx = s (1 - s) = s - s^2, with s the forward output (tensor):
-                    // gated architectures (a sigmoid attention/output gate) put this on every
-                    // layer's backward path, and no backend had it.
-                    if (src0_needs_grads) {
-                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_sub(ctx, tensor, ggml_sqr(ctx, tensor))));
                     }
                 } break;
                 case GGML_UNARY_OP_EXPM1: {

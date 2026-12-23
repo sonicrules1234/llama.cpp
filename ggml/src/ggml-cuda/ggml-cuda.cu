@@ -2269,8 +2269,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
-        case GGML_OP_GATED_DELTA_NET_BACK:
-            return ggml_cuda_gated_delta_net_back_supported(op);
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
@@ -4073,6 +4071,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
             return true;
+        case GGML_OP_GATED_DELTA_NET_BACK:
+            return ggml_cuda_gated_delta_net_back_supported(op);
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_DSV4_HC_COMB:

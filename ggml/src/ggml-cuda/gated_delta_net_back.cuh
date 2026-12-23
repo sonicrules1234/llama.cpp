@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 // The backward of the gated delta rule (GGML_OP_GATED_DELTA_NET_BACK): the CUDA twin of the

@@ -1,5 +1,6 @@
 #include "gated_delta_net_back.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-launch.cuh"
 
 // The backward of the gated delta rule, one CUDA block per (sequence, head), in the math of
 // the CPU reference (ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net_back_f32), with
