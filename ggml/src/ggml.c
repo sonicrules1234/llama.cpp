@@ -7569,7 +7569,9 @@ static void ggml_compute_backward(
                 } break;
                 case GGML_UNARY_OP_SIGMOID: {
                     if (src0_needs_grads) {
-                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_sigmoid_back(ctx, grad, src0));
+                        // SIGMOID_BACK kernels need dim-0-contiguous grad and forward output
+                        ggml_add_or_set(ctx, cgraph, isrc0,
+                            ggml_sigmoid_back(ctx, ggml_cont(ctx, grad), ggml_cont(ctx, src0)));
                     }
                 } break;
                 case GGML_UNARY_OP_EXP: {

@@ -343,7 +343,9 @@ static void ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
         add(opt_ctx->grad_v[i], buft);
     }
     add(opt_ctx->inputs, fallback);
-    add(opt_ctx->outputs, fallback);
+    // outputs (the logits) is not allocated statically: pinning it to backend 0 makes the
+    // scheduler abort when the producing MUL_MAT straddles devices (src1 on another backend).
+    // The scheduler allocates it with the graph instead.
     add(opt_ctx->labels, fallback);
     add(opt_ctx->loss, fallback);
     add(opt_ctx->pred, fallback);
@@ -842,7 +844,8 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
     }
     // find the first (highest-index) forward node with a non-finite grad, then
     // report which backward node produces that grad tensor
-    for (int i = g->n_nodes - 1; i >= 0; --i) {
+    int printed = 0;
+    for (int i = 0; i < g->n_nodes; ++i) {
         struct ggml_tensor * grad = ggml_graph_get_grad(g, g->nodes[i]);
         if (!grad || grad->type != GGML_TYPE_F32 || !grad->data || !grad->buffer) continue;
         if (!ggml_backend_buffer_is_host(grad->buffer)) continue;
@@ -854,8 +857,8 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
         if (!bad) continue;
         for (int64_t k = 0; k < ggml_nelements(grad); ++k) {
             if (!std::isfinite(v[k])) {
-                fprintf(stderr, "FT_DEBUG_GRAD: first bad grad: node %d (%s, %s) grad=%p first_bad[%lld]=%g\n",
-                        i, g->nodes[i]->name, ggml_op_name(g->nodes[i]->op), (void *) grad, (long long) k, (double) v[k]);
+                fprintf(stderr, "FT_DEBUG_GRAD: bad grad: node %d (%s, %s) first_bad[%lld]=%g\n",
+                        i, g->nodes[i]->name, ggml_op_name(g->nodes[i]->op), (long long) k, (double) v[k]);
                 break;
             }
         }
@@ -884,11 +887,35 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
                     fprintf(stderr, "FT_DEBUG_GRAD:     src[%d] = %s (%s, %s)\n", s,
                             g->nodes[j]->src[s]->name, ggml_op_name(g->nodes[j]->src[s]->op),
                             ggml_type_name(g->nodes[j]->src[s]->type));
+                    struct ggml_tensor * ss = g->nodes[j]->src[s];
+                    if (ggml_is_quantized(ss->type) && ss->data && ss->buffer && ggml_backend_buffer_is_host(ss->buffer)) {
+                        // dequantize every row and count rows with any non-finite value
+                        std::vector<float> row(ss->ne[0]);
+                        int64_t bad_rows = 0, first_bad = -1;
+                        for (int64_t r = 0; r < ss->ne[1]; ++r) {
+                            ggml_get_type_traits(ss->type)->to_float((const char *) ss->data + r*ss->nb[1], row.data(), ss->ne[0]);
+                            bool bad = false; for (float v : row) if (!std::isfinite(v)) { bad = true; break; }
+                            if (bad) { bad_rows++; if (first_bad < 0) first_bad = r; }
+                        }
+                        fprintf(stderr, "FT_DEBUG_GRAD:       src[%d] %s dequant: %lld/%lld bad rows, first bad row %lld\n", s, ggml_type_name(ss->type), (long long) bad_rows, (long long) ss->ne[1], (long long) first_bad);
+                        if (first_bad >= 0) {
+                            const uint8_t * raw = (const uint8_t *) ss->data + first_bad*ss->nb[1];
+                            fprintf(stderr, "FT_DEBUG_GRAD:       bad row %lld first 16 bytes:", (long long) first_bad);
+                            for (int bi = 0; bi < 16; ++bi) fprintf(stderr, " %02x", raw[bi]);
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                    if (ss->type == GGML_TYPE_F32 && ss->data && ss->buffer && ggml_backend_buffer_is_host(ss->buffer)) {
+                        const float * v = (const float *) ss->data;
+                        int64_t nbad = 0;
+                        for (int64_t k = 0; k < ggml_nelements(ss); ++k) if (!std::isfinite(v[k])) nbad++;
+                        fprintf(stderr, "FT_DEBUG_GRAD:       src[%d] host data: %lld/%lld non-finite\n", s, (long long) nbad, (long long) ggml_nelements(ss));
+                    }
                 }
                 break;
             }
         }
-        break;
+        if (printed++ >= 4) break;
     }
 }
 
