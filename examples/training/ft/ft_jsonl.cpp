@@ -41,8 +41,8 @@ bool parse_record(const std::string & line, Example & ex) {
             ex.prompt = j["messages"].dump();
             return true;
         }
-        ex.prompt = get_str(j, {"prompt", "question", "instruction", "input"});
-        ex.completion = get_str(j, {"completion", "answer", "output"});
+        ex.prompt = get_str(j, {"prompt", "question", "instruction", "input", "user"});
+        ex.completion = get_str(j, {"completion", "answer", "output", "assistant"});
         if (!ex.prompt.empty() && !ex.completion.empty()) return true;
         ex.prompt = "";
         ex.completion = get_str(j, {"text"});
