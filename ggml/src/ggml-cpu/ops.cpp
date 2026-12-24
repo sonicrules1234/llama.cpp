@@ -1224,8 +1224,6 @@ static void ggml_compute_forward_acc_f32(
     GGML_ASSERT(offset + (ne10 == 0 ? 0 : ne10-1)*nb0  + (ne11 == 0 ? 0 : ne11-1)*nb1  + (ne12 == 0 ? 0 : ne12-1)*nb2  + (ne13 == 0 ? 0 : ne13-1)*nb3  < ggml_nbytes(dst));
     GGML_ASSERT(offset + (ne10 == 0 ? 0 : ne10-1)*nb00 + (ne11 == 0 ? 0 : ne11-1)*nb01 + (ne12 == 0 ? 0 : ne12-1)*nb02 + (ne13 == 0 ? 0 : ne13-1)*nb03 < ggml_nbytes(src0));
 
-    GGML_ASSERT(nb10 == sizeof(float));
-
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -1240,17 +1238,27 @@ static void ggml_compute_forward_acc_f32(
         const int i2 = (ir - i3*ne12*ne11)/ne11;
         const int i1 = (ir - i3*ne12*ne11 - i2*ne11);
 
+        if (nb10 == sizeof(float)) {
 #ifdef GGML_USE_ACCELERATE
-        vDSP_vadd(
-                (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset), 1,
-                (float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11), 1,
-                (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1  + offset), 1, nc);
+            vDSP_vadd(
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset), 1,
+                    (float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11), 1,
+                    (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1  + offset), 1, nc);
 #else
-        ggml_vec_add_f32(nc,
-                (float *) ((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1  + offset),
-                (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset),
-                (float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11));
+            ggml_vec_add_f32(nc,
+                    (float *) ((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1  + offset),
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset),
+                    (float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11));
 #endif
+        } else {
+            // strided src1 (e.g. a view into a packed gradient): walk element by element
+            const float * s1 = (const float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11);
+            float * d = (float *) ((char *) dst->data + i3*nb3 + i2*nb2 + i1*nb1 + offset);
+            const float * s0 = (const float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset);
+            for (int j = 0; j < nc; ++j) {
+                d[j] = s0[j] + *(const float *) ((const char *) s1 + j*nb10);
+            }
+        }
     }
 }
 
@@ -11626,6 +11634,7 @@ static void ggml_compute_forward_gated_delta_net_back_f32(
     const int64_t neg0 = src_g->ne[0];
     const bool    kda  = neg0 == S_v;
     const int64_t K    = ggml_get_op_params_i32(dst, 0);
+    const bool     zero_snapshot = ggml_get_op_params_i32(dst, 1) != 0;
     const int64_t rq3  = n_seqs / neq3;
     const int64_t rk3  = n_seqs / nek3;
     const float   scale = 1.0f / sqrtf((float) S_v);
@@ -11720,7 +11729,7 @@ static void ggml_compute_forward_gated_delta_net_back_f32(
 
                 // a snapshot slot that captured the state after token t
                 const int64_t slot = n_tokens - 1 - t;
-                if (slot < K) {
+                if (!zero_snapshot && slot < K) {
                     const float * gs = gs_base + slot * snap + (iv3 * H + iv1) * SS;
                     for (int64_t x = 0; x < SS; ++x) {
                         dM[x] += gs[x];

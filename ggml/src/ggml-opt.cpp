@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <map>
 #include <random>
+#include <set>
 #include <vector>
 
 struct ggml_opt_dataset {
@@ -827,25 +828,30 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
     if (!g) return;
     // grad_accs live in ctx_static (not reused by the graph scheduler): reliable after eval.
     // only host buffers are safe to read directly; device accumulators are skipped.
+    static std::set<std::string> reported_accs;
     for (size_t i = 0; i < opt_ctx->grad_accs.size(); ++i) {
         struct ggml_tensor * acc = opt_ctx->grad_accs[i];
         if (!acc || acc->type != GGML_TYPE_F32 || !acc->data || !acc->buffer) continue;
         if (!ggml_backend_buffer_is_host(acc->buffer)) continue;
+        const char * nm  = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? opt_ctx->gf->nodes[i]->name : "?";
+        if (reported_accs.count(nm)) continue;
         const float * v = (const float *) acc->data;
         for (int64_t k = 0; k < ggml_nelements(acc); ++k) {
             if (!std::isfinite(v[k])) {
-                const char * nm  = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? opt_ctx->gf->nodes[i]->name : "?";
                 const char * opn = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? ggml_op_name(opt_ctx->gf->nodes[i]->op) : "?";
-                fprintf(stderr, "FT_DEBUG_GRAD: grad_acc[%zu] for node %s (%s) [%lld] = %g\n",
+                fprintf(stderr, "FT_DEBUG_GRAD: grad_acc[%zu] for node %s (%s) [%lld] = %g [first occurrence]\n",
                         i, nm, opn, (long long) k, (double) v[k]);
+                reported_accs.insert(nm);
                 break;
             }
         }
     }
     // find the first (highest-index) forward node with a non-finite grad, then
     // report which backward node produces that grad tensor
+    static std::set<std::string> reported_nodes;
     int printed = 0;
     for (int i = 0; i < g->n_nodes; ++i) {
+        if (reported_nodes.count(g->nodes[i]->name)) continue;
         struct ggml_tensor * grad = ggml_graph_get_grad(g, g->nodes[i]);
         if (!grad || grad->type != GGML_TYPE_F32 || !grad->data || !grad->buffer) continue;
         if (!ggml_backend_buffer_is_host(grad->buffer)) continue;
@@ -915,6 +921,7 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
                 break;
             }
         }
+        reported_nodes.insert(g->nodes[i]->name);
         if (printed++ >= 4) break;
     }
 }

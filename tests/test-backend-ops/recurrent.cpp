@@ -334,22 +334,25 @@ struct test_gated_delta_net_grad : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t K;
+    const ggml_type qkv_type;
+    const int64_t v_head_count;
+    const float g_min, g_max;
 
     std::string vars() override {
-        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, K);
+        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, K) + "," + ggml_type_name(qkv_type);
     }
 
     test_gated_delta_net_grad(int64_t head_count = 2, int64_t head_size = 4, int64_t n_seq_tokens = 3,
-            int64_t n_seqs = 1, bool kda = false, int64_t K = 1)
-        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K) {}
+            int64_t n_seqs = 1, bool kda = false, int64_t K = 1, ggml_type qkv_type = GGML_TYPE_F32, int64_t v_head_count = 0, float g_min = -1.0f, float g_max = -0.1f)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K), qkv_type(qkv_type), v_head_count(v_head_count == 0 ? head_count : v_head_count), g_min(g_min), g_max(g_max) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
-        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
-        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
-        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kda ? head_size : 1, head_count, n_seq_tokens, n_seqs);
-        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_seq_tokens, n_seqs);
-        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, head_count, n_seqs);
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, qkv_type, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, qkv_type, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, qkv_type, head_size, v_head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kda ? head_size : 1, v_head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, v_head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, v_head_count, n_seqs);
         for (ggml_tensor * t : {q, k, v, g, beta, state}) {
             ggml_set_param(t);
         }
@@ -365,7 +368,7 @@ struct test_gated_delta_net_grad : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -1.0f, -0.1f);   // decays in (0.37, 0.9): gradients stay visible
+                init_tensor_uniform(t, g_min, g_max);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.1f, 0.9f);
             } else {
@@ -673,6 +676,17 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_grad(2, 4, 3, 1, false, 1));
     test_cases.emplace_back(new test_gated_delta_net_grad(2, 4, 3, 2, true, 1));
     test_cases.emplace_back(new test_gated_delta_net_grad(1, 8, 4, 1, false, 3));
+    // training configuration: T=1, head_size=128 (the 27B's delta-net heads)
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 128, 1, 1, false, 1));
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 128, 1, 1, true, 1));
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 128, 1, 1, false, 1, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 128, 1, 1, true, 1, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 4, 3, 1, false, 1, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -10.0f, -1.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_F32, 48, -10.0f, -1.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -20.0f, -1.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_F32, 48));
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, false, true, false, false, false, false, -20.0f, GGML_TYPE_BF16));

@@ -4860,6 +4860,23 @@ void llama_context::opt_epoch_iter(
             }
             ggml_opt_eval(opt_ctx, result);
             if (train && std::getenv("FT_DEBUG_NAN")) {
+                // forward check: are the logits themselves NaN (forward corruption) or only grads?
+                {
+                    struct ggml_tensor * logits = res->get_logits();
+                    if (logits && logits->data) {
+                        std::vector<float> buf((size_t) ggml_nelements(logits));
+                        ggml_backend_tensor_get(logits, buf.data(), 0, (int64_t)(buf.size() * sizeof(float)));
+                        int64_t nbad = 0;
+                        for (float v : buf) if (!std::isfinite(v)) nbad++;
+                        static bool logits_reported = false;
+                        if (nbad && !logits_reported) {
+                            logits_reported = true;
+                            fprintf(stderr, "FT_DEBUG_NAN: logits %lld/%lld non-finite (ubatch pos %lld) [first occurrence]\n", (long long) nbad, (long long) buf.size(), (long long) pos_ctx);
+                        }
+                    }
+                }
+            }
+            if (train && std::getenv("FT_DEBUG_NAN")) {
                 for (auto & kv : *loras) {
                     for (auto & ab : kv.first->ab_map) {
                         for (ggml_tensor * t : {ab.second.a, ab.second.b}) {
@@ -4868,7 +4885,11 @@ void llama_context::opt_epoch_iter(
                             ggml_backend_tensor_get(t, buf.data(), 0, (int64_t)(buf.size() * sizeof(float)));
                             for (size_t k = 0; k < buf.size(); ++k) {
                                 if (!std::isfinite(buf[k])) {
-                                    fprintf(stderr, "FT_DEBUG_NAN: %s[%zu] = %g\n", t->name, k, (double) buf[k]);
+                                    static bool adapter_reported = false;
+                                    if (!adapter_reported) {
+                                        adapter_reported = true;
+                                        fprintf(stderr, "FT_DEBUG_NAN: %s[%zu] = %g [first occurrence]\n", t->name, k, (double) buf[k]);
+                                    }
                                     break;
                                 }
                             }

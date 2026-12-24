@@ -1,6 +1,7 @@
 #include "gated_delta_net_back.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/convert.cuh"
 
 // The backward of the gated delta rule, one CUDA block per (sequence, head), in the math of
 // the CPU reference (ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net_back_f32), with
@@ -30,10 +31,10 @@
 // A row of the state depends only on the same row of the previous state, so thread j
 // recomputes its own row with no cross-thread dependency beyond the shared a, k, v loads.
 
-template <int S_v>
+template <typename T_in, int S_v>
 __global__ void __launch_bounds__(S_v, 1)
 gated_delta_net_back_cuda(
-        const float * __restrict__ q,     const float * __restrict__ k,     const float * __restrict__ v,
+        const T_in * __restrict__ q,     const T_in * __restrict__ k,     const T_in * __restrict__ v,
         const float * __restrict__ g,     const float * __restrict__ beta,  const float * __restrict__ s0,
         const float * __restrict__ grad,  float * ckpt,  float * seg,  // written and re-read in this kernel: no __restrict__ (the read-only cache could serve a stale row)
         float * __restrict__ dq,  float * __restrict__ dk,  float * __restrict__ dv,
@@ -43,7 +44,7 @@ gated_delta_net_back_cuda(
         const int64_t sq1, const int64_t sq2, const int64_t sq3,
         const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t sv1, const int64_t sv2, const int64_t sv3,
-        const int      kda, const int K, const float scale, const int64_t C) {
+        const int      kda, const int K, const float scale, const int64_t C, const int zero_snapshot) {
     constexpr int SS = S_v * S_v;
 
 
@@ -83,13 +84,27 @@ gated_delta_net_back_cuda(
     auto g_at = [&](int64_t t) { return g + (iv3 * T + t) * H * neg0 + iv1 * neg0; };
     auto b_at = [&](int64_t t) { return beta[(iv3 * T + t) * H + iv1]; };
 
+
+    // convert one input element to float (F32 pass-through, BF16 widen)
+    auto to_f32 = [](auto v) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(v)>, ggml_bf16_t>) {
+            // BF16 -> F32 is a bit shift of the exponent/mantissa
+            const uint32_t bits = ((uint32_t) v.bits) << 16;
+            float f;
+            memcpy(&f, &bits, sizeof(f));
+            return f;
+        } else {
+            return (float) v;
+        }
+    };
+
     // one forward step of row j: Mnext_j = a (.) Mprev_j + k delta_j, with a, k, v for token t
     // loaded into shared by every thread first
     auto fwd_step = [&](const float * Mprev, float * Mnext, int64_t t) {
         const float * g_t = g_at(t);
         a_s[j] = expf(kda ? g_t[j] : g_t[0]);
-        k_s[j] = k_at(t)[j];
-        v_s[j] = v_at(t)[j];
+        k_s[j] = to_f32(k_at(t)[j]);
+        v_s[j] = to_f32(v_at(t)[j]);
         __syncthreads();
         const float b = b_at(t);
         float u = 0.0f;
@@ -156,9 +171,9 @@ gated_delta_net_back_cuda(
     for (int64_t t = t1 - 1; t >= t0; --t) {
         const float * g_t = g_at(t);
         a_s[j]  = expf(kda ? g_t[j] : g_t[0]);
-        q_s[j]  = q_at(t)[j];
-        k_s[j]  = k_at(t)[j];
-        v_s[j]  = v_at(t)[j];
+        q_s[j]  = to_f32(q_at(t)[j]);
+        k_s[j]  = to_f32(k_at(t)[j]);
+        v_s[j]  = to_f32(v_at(t)[j]);
         gy_s[j] = gy_all[((iv3 * T + t) * H + iv1) * S_v + j];
         acc_dq[j] = 0.0f;
         acc_dk[j] = 0.0f;
@@ -173,7 +188,7 @@ gated_delta_net_back_cuda(
 
         // a snapshot slot that captured the state after token t
         const int64_t slot = T - 1 - t;
-        if (slot < K) {
+        if (!zero_snapshot && slot < K) {
             const float * gs = gs_all + slot * snap + (iv3 * H + iv1) * SS + j * S_v;
             for (int i = 0; i < S_v; ++i) {
                 dMj[i] += gs[i];
@@ -277,10 +292,16 @@ gated_delta_net_back_cuda(
 bool ggml_cuda_gated_delta_net_back_supported(const ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2],
                       * g = dst->src[3], * b = dst->src[4], * s = dst->src[5], * gr = dst->src[6];
-    for (const ggml_tensor * t : { q, k, v, g, b, s, gr }) {
+    for (const ggml_tensor * t : { g, b, s, gr }) {
         if (t == nullptr || t->type != GGML_TYPE_F32) {
             return false;
         }
+    }
+    // q, k and v may be F32 or BF16 (the forward kernel accepts both); all three must agree
+    if (q == nullptr || k == nullptr || v == nullptr ||
+        q->type != k->type || k->type != v->type ||
+        (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_BF16)) {
+        return false;
     }
     const int64_t S_v = v->ne[0];
     if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
@@ -292,28 +313,29 @@ bool ggml_cuda_gated_delta_net_back_supported(const ggml_tensor * dst) {
     if (!(g->ne[0] == 1 || g->ne[0] == S_v)) {
         return false;
     }
-    return dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+    const bool ok = dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
            ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) && ggml_is_contiguous_rows(v) &&
            ggml_is_contiguous(g) && ggml_is_contiguous(b) && ggml_is_contiguous(s) && ggml_is_contiguous(gr);
+    return ok;
 }
 
-template <int S_v>
+template <typename T_in, int S_v>
 static void launch_gated_delta_net_back(
-        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const T_in * q, const T_in * k, const T_in * v, const float * g, const float * beta,
         const float * s0, const float * grad, float * ckpt, float * seg, int64_t C,
         float * dq, float * dk, float * dv, float * dg, float * db, float * ds,
         int64_t H, int64_t T, int64_t n_seqs,
         int64_t neq1, int64_t neq3, int64_t nek1, int64_t nek3,
         int64_t sq1, int64_t sq2, int64_t sq3, int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3,
-        int kda, int K, float scale, cudaStream_t stream) {
+        int kda, int K, float scale, cudaStream_t stream, int zero_snapshot) {
     const dim3 grid((unsigned) H, (unsigned) n_seqs, 1);
     const dim3 block(S_v, 1, 1);
     const ggml_cuda_kernel_launch_params lp(grid, block, (size_t) 0, stream);
-    ggml_cuda_kernel_launch(gated_delta_net_back_cuda<S_v>, lp,
+    ggml_cuda_kernel_launch(gated_delta_net_back_cuda<T_in, S_v>, lp,
         q, k, v, g, beta, s0, grad, ckpt, seg, dq, dk, dv, dg, db, ds,
         H, T, n_seqs, neq1, neq3, nek1, nek3, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,
-        kda, K, scale, C);
+        kda, K, scale, C, zero_snapshot);
 }
 
 void ggml_cuda_op_gated_delta_net_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -329,6 +351,7 @@ void ggml_cuda_op_gated_delta_net_back(ggml_backend_cuda_context & ctx, ggml_ten
     const int64_t nek1 = src_k->ne[1], nek3 = src_k->ne[3];
     const int     kda  = src_g->ne[0] == S_v;
     const int     K    = ggml_get_op_params_i32(dst, 0);
+    const int     zero_snapshot = ggml_get_op_params_i32(dst, 1);
     const float   scale = 1.0f / sqrtf((float) S_v);
     GGML_ASSERT(n_seqs % neq3 == 0 && n_seqs % nek3 == 0);
     GGML_ASSERT(H % neq1 == 0 && H % nek1 == 0);
@@ -354,22 +377,38 @@ void ggml_cuda_op_gated_delta_net_back(ggml_backend_cuda_context & ctx, ggml_ten
     // per block: the C + 1 segment states, then S' and dS (2 more)
     ggml_cuda_pool_alloc<float> seg (ctx.pool(), (size_t) n_seqs * H * (C + 3) * S_v * S_v);
 
-    const int64_t sq1 = src_q->nb[1] / sizeof(float), sq2 = src_q->nb[2] / sizeof(float), sq3 = src_q->nb[3] / sizeof(float);
-    const int64_t sk1 = src_k->nb[1] / sizeof(float), sk2 = src_k->nb[2] / sizeof(float), sk3 = src_k->nb[3] / sizeof(float);
-    const int64_t sv1 = src_v->nb[1] / sizeof(float), sv2 = src_v->nb[2] / sizeof(float), sv3 = src_v->nb[3] / sizeof(float);
+    // strides are in elements of the q/k/v type (F32 or BF16)
+    const size_t esz = ggml_type_size(src_q->type);
+    const int64_t sq1 = src_q->nb[1] / esz, sq2 = src_q->nb[2] / esz, sq3 = src_q->nb[3] / esz;
+    const int64_t sk1 = src_k->nb[1] / esz, sk2 = src_k->nb[2] / esz, sk3 = src_k->nb[3] / esz;
+    const int64_t sv1 = src_v->nb[1] / esz, sv2 = src_v->nb[2] / esz, sv3 = src_v->nb[3] / esz;
 
-#define GDN_BACK_LAUNCH(SV) \
-    launch_gated_delta_net_back<SV>((const float *) src_q->data, (const float *) src_k->data, (const float *) src_v->data, \
-        (const float *) src_g->data, (const float *) src_b->data, (const float *) src_s->data, (const float *) src_gr->data, \
-        ckpt.get(), seg.get(), C, dq, dk, dv, dg, db, ds, H, T, n_seqs, neq1, neq3, nek1, nek3, \
-        sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, kda, K, scale, stream)
-    switch (S_v) {
-        case 16:  GDN_BACK_LAUNCH(16);  break;
-        case 32:  GDN_BACK_LAUNCH(32);  break;
-        case 64:  GDN_BACK_LAUNCH(64);  break;
-        case 128: GDN_BACK_LAUNCH(128); break;
-        default:  GGML_ABORT("gated_delta_net_back: unsupported S_v");
+    auto launch_typed = [&](auto * q_ptr, auto * k_ptr, auto * v_ptr) {
+        using T_in = std::remove_pointer_t<decltype(q_ptr)>;
+        switch (S_v) {
+            case 16:  launch_gated_delta_net_back<T_in, 16>(q_ptr, k_ptr, v_ptr,
+                (const float *) src_g->data, (const float *) src_b->data, (const float *) src_s->data, (const float *) src_gr->data,
+                ckpt.get(), seg.get(), C, dq, dk, dv, dg, db, ds, H, T, n_seqs, neq1, neq3, nek1, nek3,
+                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, kda, K, scale, stream, zero_snapshot); break;
+            case 32:  launch_gated_delta_net_back<T_in, 32>(q_ptr, k_ptr, v_ptr,
+                (const float *) src_g->data, (const float *) src_b->data, (const float *) src_s->data, (const float *) src_gr->data,
+                ckpt.get(), seg.get(), C, dq, dk, dv, dg, db, ds, H, T, n_seqs, neq1, neq3, nek1, nek3,
+                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, kda, K, scale, stream, zero_snapshot); break;
+            case 64:  launch_gated_delta_net_back<T_in, 64>(q_ptr, k_ptr, v_ptr,
+                (const float *) src_g->data, (const float *) src_b->data, (const float *) src_s->data, (const float *) src_gr->data,
+                ckpt.get(), seg.get(), C, dq, dk, dv, dg, db, ds, H, T, n_seqs, neq1, neq3, nek1, nek3,
+                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, kda, K, scale, stream, zero_snapshot); break;
+            case 128: launch_gated_delta_net_back<T_in, 128>(q_ptr, k_ptr, v_ptr,
+                (const float *) src_g->data, (const float *) src_b->data, (const float *) src_s->data, (const float *) src_gr->data,
+                ckpt.get(), seg.get(), C, dq, dk, dv, dg, db, ds, H, T, n_seqs, neq1, neq3, nek1, nek3,
+                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, kda, K, scale, stream, zero_snapshot); break;
+            default:  GGML_ABORT("gated_delta_net_back: unsupported S_v");
+        }
+    };
+    switch (src_q->type) {
+        case GGML_TYPE_F32:  launch_typed((const float *) src_q->data, (const float *) src_k->data, (const float *) src_v->data); break;
+        case GGML_TYPE_BF16: launch_typed((const ggml_bf16_t *) src_q->data, (const ggml_bf16_t *) src_k->data, (const ggml_bf16_t *) src_v->data); break;
+        default: GGML_ABORT("gated_delta_net_back: unsupported q/k/v type");
     }
-#undef GDN_BACK_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }

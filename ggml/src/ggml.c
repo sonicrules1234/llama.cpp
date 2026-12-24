@@ -6693,13 +6693,15 @@ struct ggml_tensor * ggml_gated_delta_net_back(
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
         struct ggml_tensor  * grad,
-        int64_t               K) {
+        int64_t               K,
+        bool                  zero_snapshot) {
     GGML_ASSERT(grad->type == GGML_TYPE_F32 && ggml_is_contiguous(grad));
     const int64_t n = ggml_nelements(q) + ggml_nelements(k) + ggml_nelements(v)
                     + ggml_nelements(g) + ggml_nelements(beta) + ggml_nelements(state);
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, zero_snapshot ? 1 : 0);
 
     result->op     = GGML_OP_GATED_DELTA_NET_BACK;
     result->src[0] = q;
@@ -7521,9 +7523,13 @@ static void ggml_compute_backward(
             // The recurrence run in reverse (ggml_gated_delta_net_back): one op returns every
             // input's gradient packed in input order, and each input that needs one takes its
             // block. A training graph starts from a zero state, so dstate is usually unused.
+            // the CUDA backward needs contiguous inputs (q/k/v/g/beta/state); views into
+            // the rs cache or conv gathers are not, so materialize them here
             struct ggml_tensor * back = ggml_gated_delta_net_back(ctx,
-                    tensor->src[0], tensor->src[1], tensor->src[2], tensor->src[3], tensor->src[4], tensor->src[5],
-                    ggml_cont(ctx, grad), ggml_get_op_params_i32(tensor, 0));
+                    ggml_cont(ctx, tensor->src[0]), ggml_cont(ctx, tensor->src[1]),
+                    ggml_cont(ctx, tensor->src[2]), ggml_cont(ctx, tensor->src[3]),
+                    ggml_cont(ctx, tensor->src[4]), ggml_cont(ctx, tensor->src[5]),
+                    ggml_cont(ctx, grad), ggml_get_op_params_i32(tensor, 0), tensor->src[6] == NULL);
             size_t offset = 0;
             for (int j = 0; j < 6; ++j) {
                 struct ggml_tensor * src = tensor->src[j];
