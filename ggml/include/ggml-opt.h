@@ -185,6 +185,16 @@ extern "C" {
     // must be called exactly once prior to calling ggml_opt_eval
     GGML_API void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward);
 
+    // adopt an already-built forward graph as the static graph, building the
+    // backward and optimizer graphs once instead of per evaluation; the caller
+    // keeps ctx_compute alive and refreshes inputs via the graph result
+    GGML_API void ggml_opt_adopt_static(
+        ggml_opt_context_t    opt_ctx,
+        struct ggml_context * ctx_compute,
+        struct ggml_cgraph  * gf,
+        struct ggml_tensor  * inputs,
+        struct ggml_tensor  * outputs);
+
     // do forward pass, increment result if not NULL, do backward pass if allocated
     GGML_API void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result);
 

@@ -60,6 +60,7 @@ struct ggml_opt_context {
     struct ggml_cgraph * gb_grad = nullptr;
     struct ggml_cgraph * gb_opt  = nullptr;
     bool static_graphs           = false;
+    bool adopted_static          = false;
     bool eval_ready              = false;
     std::vector<struct ggml_tensor *> grad_accs;
     std::vector<struct ggml_tensor *> grad_m;
@@ -320,17 +321,19 @@ static ggml_cgraph * dup_graph(ggml_context * ctx, ggml_cgraph * src) {
         ggml_build_forward_expand(dst, map_tensor(tensor_map, ctx, src->nodes[i]));
     }
     GGML_ASSERT(dst->n_nodes == src->n_nodes);
-    for (int i = 0; i < src->n_nodes; ++i) {
-        const size_t igrad_src = ggml_hash_find(&src->visited_hash_set, src->nodes[i]);
-        const size_t igrad_dst = ggml_hash_find(&dst->visited_hash_set, dst->nodes[i]);
+    if (src->grads != nullptr && dst->grads != nullptr) {
+        for (int i = 0; i < src->n_nodes; ++i) {
+            const size_t igrad_src = ggml_hash_find(&src->visited_hash_set, src->nodes[i]);
+            const size_t igrad_dst = ggml_hash_find(&dst->visited_hash_set, dst->nodes[i]);
 
-        GGML_ASSERT(igrad_src != GGML_HASHSET_FULL);
-        GGML_ASSERT(ggml_bitset_get(src->visited_hash_set.used, igrad_src));
-        GGML_ASSERT(igrad_dst != GGML_HASHSET_FULL);
-        GGML_ASSERT(ggml_bitset_get(dst->visited_hash_set.used, igrad_dst));
+            GGML_ASSERT(igrad_src != GGML_HASHSET_FULL);
+            GGML_ASSERT(ggml_bitset_get(src->visited_hash_set.used, igrad_src));
+            GGML_ASSERT(igrad_dst != GGML_HASHSET_FULL);
+            GGML_ASSERT(ggml_bitset_get(dst->visited_hash_set.used, igrad_dst));
 
-        dst->grads[igrad_dst]     = src->grads[igrad_src];
-        dst->grad_accs[igrad_dst] = src->grad_accs[igrad_src];
+            dst->grads[igrad_dst]     = src->grads[igrad_src];
+            dst->grad_accs[igrad_dst] = src->grad_accs[igrad_src];
+        }
     }
 
     return dst;
@@ -380,7 +383,7 @@ static void ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
 
 static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     GGML_ASSERT(opt_ctx->ctx_compute && "no compute context set, either use static graphs or set one with ggml_opt_prepare_alloc");
-    GGML_ASSERT((!opt_ctx->static_graphs || opt_ctx->inputs->data) && "when using static graphs the inputs must be allocated statically");
+    GGML_ASSERT((!opt_ctx->static_graphs || opt_ctx->adopted_static || opt_ctx->inputs->data) && "when using static graphs the inputs must be allocated statically");
 
     const enum ggml_opt_optimizer_type optimizer = opt_ctx->optimizer;
 
@@ -642,6 +645,43 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     return result;
 }
 
+void ggml_opt_adopt_static(
+        ggml_opt_context_t    opt_ctx,
+        struct ggml_context * ctx_compute,
+        struct ggml_cgraph  * gf,
+        struct ggml_tensor  * inputs,
+        struct ggml_tensor  * outputs) {
+    GGML_ASSERT(!opt_ctx->static_graphs);
+    GGML_ASSERT(ctx_compute && gf && inputs && outputs);
+    opt_ctx->ctx_compute      = ctx_compute;
+    opt_ctx->gf               = gf;
+    opt_ctx->inputs           = inputs;
+    opt_ctx->outputs          = outputs;
+    opt_ctx->build_type       = GGML_OPT_BUILD_TYPE_OPT;
+    opt_ctx->build_type_alloc = GGML_OPT_BUILD_TYPE_OPT;
+    opt_ctx->static_graphs    = true;
+    opt_ctx->adopted_static   = true;
+    ggml_opt_build(opt_ctx);
+
+    {
+        std::vector<struct ggml_tensor *> input_leafs;
+        for (int i = 0; i < gf->n_leafs; ++i) {
+            if ((gf->leafs[i]->flags & GGML_TENSOR_FLAG_INPUT) && gf->leafs[i]->view_src == nullptr && gf->leafs[i]->data == nullptr) {
+                input_leafs.push_back(gf->leafs[i]);
+            }
+        }
+        if (!input_leafs.empty()) {
+            // input leafs default to the last backend (CPU) in normal scheduling;
+            // allocating them on an accelerator breaks device affinity for
+            // consumers whose pre-allocated views live on another device
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, ggml_backend_sched_get_n_backends(opt_ctx->backend_sched) - 1));
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(buft, input_leafs.data(), (int) input_leafs.size());
+            GGML_ASSERT(buf && "ggml_opt_adopt_static: failed to allocate input leafs");
+            opt_ctx->buf_statics.push_back(buf);
+        }
+    }
+}
+
 void ggml_opt_free(ggml_opt_context_t opt_ctx) {
     if (opt_ctx == nullptr) {
         return;
@@ -799,6 +839,30 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
 
     if (!opt_ctx->static_graphs) {
         ggml_opt_build(opt_ctx);
+        // with opt_period == 1 every ubatch is an optimizer step, so the
+        // grad_accs must be cleared before each one; the reset above only
+        // runs for opt_period > 1, which left grads accumulating forever
+        // (and overflowing) when -ub == -b. ggml_graph_reset also clears
+        // the AdamW momenta, so only the grad_accs are cleared here
+        if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_OPT && opt_ctx->opt_period == 1) {
+            for (int i = 0; i < opt_ctx->gb_opt->n_nodes; ++i) {
+                struct ggml_tensor * grad_acc = ggml_graph_get_grad_acc(opt_ctx->gb_opt, opt_ctx->gb_opt->nodes[i]);
+                if (!grad_acc) {
+                    continue;
+                }
+                if (opt_ctx->gb_opt->nodes[i]->flags & GGML_TENSOR_FLAG_LOSS) {
+                    const float onef = 1.0f;
+                    if (grad_acc->buffer) {
+                        ggml_backend_tensor_set(grad_acc, &onef, 0, sizeof(float));
+                    } else {
+                        GGML_ASSERT(grad_acc->data);
+                        *((float *) grad_acc->data) = onef;
+                    }
+                } else {
+                    ggml_set_zero(grad_acc);
+                }
+            }
+        }
     }
 
     struct ggml_cgraph * graph = nullptr;
@@ -848,15 +912,26 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
     // grad_accs live in ctx_static (not reused by the graph scheduler): reliable after eval.
     // only host buffers are safe to read directly; device accumulators are skipped.
     static std::set<std::string> reported_accs;
+    const bool track_max = std::getenv("FT_DEBUG_GRAD_MAX") != nullptr;
     for (size_t ii = opt_ctx->grad_accs.size(); ii-- > 0; ) {
         const size_t i = ii;
         struct ggml_tensor * acc = opt_ctx->grad_accs[i];
         if (!acc || acc->type != GGML_TYPE_F32 || !acc->data || !acc->buffer) continue;
         const char * nm  = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? opt_ctx->gf->nodes[i]->name : "?";
-        if (reported_accs.count(nm)) continue;
         std::vector<float> host_acc((size_t) ggml_nelements(acc));
         ggml_backend_tensor_get(acc, host_acc.data(), 0, (int64_t)(host_acc.size() * sizeof(float)));
         const float * v = host_acc.data();
+        if (track_max) {
+            float mx = 0.0f; int64_t nbad = 0;
+            for (int64_t k = 0; k < ggml_nelements(acc); ++k) {
+                if (!std::isfinite(v[k])) nbad++;
+                else if (std::fabs(v[k]) > mx) mx = std::fabs(v[k]);
+            }
+            if (nbad > 0 || mx > 1e3f) {
+                fprintf(stderr, "FT_GRAD_MAX iter=%lld node=%s max=%g nbad=%lld\n", (long long) opt_ctx->iter, nm, (double) mx, (long long) nbad);
+            }
+        }
+        if (reported_accs.count(nm)) continue;
         for (int64_t k = 0; k < ggml_nelements(acc); ++k) {
             if (!std::isfinite(v[k])) {
                 const char * opn = (opt_ctx->gf && i < (size_t) opt_ctx->gf->n_nodes) ? ggml_op_name(opt_ctx->gf->nodes[i]->op) : "?";

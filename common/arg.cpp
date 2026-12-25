@@ -4741,6 +4741,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg({"--ft-mode"}, "{sft,qad-nvfp4,dflash2,qlora}", "llama-ft training mode (default: sft)",
         [](common_params & params, const std::string & v) { params.ft_mode = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-max-len"}, "N", "llama-ft --ft-jsonl: skip records longer than N tokens (default: 4096); the datapoint is sized to the longest kept record, not the full context",
+        [](common_params & params, int v) { params.ft_max_len = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-jsonl"}, "FILE", "JSONL Q/A dataset (messages/prompt-completion/question-answer); prompt tokens are masked, alternative to --file",
         [](common_params & params, const std::string & v) { params.ft_jsonl = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-master"}, "{bf16,f32}", "master weight dtype (default: bf16; optimizer state stays F32)",

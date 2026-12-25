@@ -708,6 +708,11 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 3, 1, false, 1, GGML_TYPE_BF16, 48));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 50.0f));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 500.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 2, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 50.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 2, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 500.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 4, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 50.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 4, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 500.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 8, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 50.0f));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_F32, 48));
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));

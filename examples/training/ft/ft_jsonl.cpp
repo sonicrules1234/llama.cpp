@@ -86,6 +86,9 @@ ggml_opt_dataset_t build_jsonl_dataset(struct llama_context * ctx, const common_
     struct Item { std::vector<llama_token> prompt_toks, completion_toks; };
     std::vector<Item> items;
     size_t n_skipped_long = 0;
+    // datapoint size: the longest usable record, not the full context, so
+    // short records are not padded (and processed) out to n_ctx
+    const int64_t max_len = params.ft_max_len > 0 ? std::min<int64_t>(params.ft_max_len, n_ctx) : n_ctx;
     for (auto & ex : examples) {
         Item item;
         if (tmpls && !ex.prompt.empty() && ex.prompt.front() == '[') {
@@ -112,20 +115,28 @@ ggml_opt_dataset_t build_jsonl_dataset(struct llama_context * ctx, const common_
             item.completion_toks = common_tokenize(ctx, ex.completion, false);
             if (!ex.mask_prompt) { item.prompt_toks.clear(); }
         }
-        if ((int64_t)(item.prompt_toks.size() + item.completion_toks.size()) > n_ctx) { n_skipped_long++; continue; }
+        if ((int64_t)(item.prompt_toks.size() + item.completion_toks.size()) > max_len) { n_skipped_long++; continue; }
         if (item.completion_toks.empty()) continue;
         items.push_back(std::move(item));
     }
-    if (items.empty()) { err = "no usable examples (all empty or longer than n_ctx)"; return nullptr; }
-    LOG_INF("ft_jsonl: %zu usable examples (%zu skipped: longer than n_ctx=%lld)\n", items.size(), n_skipped_long, (long long) n_ctx);
+    if (items.empty()) { err = "no usable examples (all empty or longer than max_len)"; return nullptr; }
+    int64_t datapoint = 0;
+    for (auto & item : items) {
+        datapoint = std::max<int64_t>(datapoint, (int64_t)(item.prompt_toks.size() + item.completion_toks.size()));
+    }
+    // the training loop needs n_ctx_train % n_batch == 0
+    const int64_t nb = std::max<int64_t>(params.n_batch, 1);
+    datapoint = ((datapoint + nb - 1) / nb) * nb;
+    LOG_INF("ft_jsonl: %zu usable examples (%zu skipped: longer than max_len=%lld), datapoint=%lld tokens\n",
+            items.size(), n_skipped_long, (long long) max_len, (long long) datapoint);
 
-    ggml_opt_dataset_t dataset = ggml_opt_dataset_init(GGML_TYPE_I32, GGML_TYPE_I32, n_ctx, n_ctx, (int64_t) items.size(), 1);
+    ggml_opt_dataset_t dataset = ggml_opt_dataset_init(GGML_TYPE_I32, GGML_TYPE_I32, datapoint, datapoint, (int64_t) items.size(), 1);
     llama_token * data   = (llama_token *) ggml_opt_dataset_data(dataset)->data;
     llama_token * labels = (llama_token *) ggml_opt_dataset_labels(dataset)->data;
     for (size_t i = 0; i < items.size(); ++i) {
-        llama_token * d = data + i * n_ctx;
-        llama_token * l = labels + i * n_ctx;
-        for (int64_t k = 0; k < n_ctx; ++k) { d[k] = pad; l[k] = -1; }
+        llama_token * d = data + i * datapoint;
+        llama_token * l = labels + i * datapoint;
+        for (int64_t k = 0; k < datapoint; ++k) { d[k] = pad; l[k] = -1; }
         size_t pos = 0;
         for (auto t : items[i].prompt_toks) d[pos++] = t;
         const size_t answer_start = pos;

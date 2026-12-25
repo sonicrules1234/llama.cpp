@@ -7490,7 +7490,13 @@ static void ggml_compute_backward(
                     dc  = dc ? ggml_concat(ctx, dc, col, 0) : col;
                 }
                 if (src0_needs_grads) {
+                    // dequantize the kernel tap first: mul with a quantized src1 is
+                    // only exercised by the CPU dequant path, which is untested for
+                    // BF16 x quantized shapes
                     struct ggml_tensor * c_k = ggml_cont(ctx, ggml_view_2d(ctx, c, 1, c->ne[1], c->nb[1], k * c->nb[0]));
+                    if (c_k->type != GGML_TYPE_F32) {
+                        c_k = ggml_cast(ctx, c_k, GGML_TYPE_F32);
+                    }
                     struct ggml_tensor * contrib = ggml_pad_ext(ctx, ggml_mul(ctx, dyT, c_k),
                             (int) k, (int) (nc - 1 - k), 0, 0, 0, 0, 0, 0); // [n_t + nc - 1, d, n_s]
                     dsx = dsx ? ggml_add(ctx, dsx, contrib) : contrib;
@@ -7611,7 +7617,11 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_CROSS_ENTROPY_LOSS: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_cross_entropy_loss_back(ctx, grad, src0, src1));
+                struct ggml_tensor * back = ggml_cross_entropy_loss_back(ctx, grad, src0, src1);
+                // rows with all-zero labels contribute 0 to the loss, so their
+                // grad must be 0 too (the raw kernel would return softmax there)
+                struct ggml_tensor * row_mask = ggml_step(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, src1), 1.0f, -0.5f));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, back, row_mask));
             }
             GGML_ASSERT(!src1_needs_grads && "backward pass for labels not implemented");
         } break;

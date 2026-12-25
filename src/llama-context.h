@@ -477,6 +477,7 @@ private:
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
+    llm_graph_result * opt_static_res = nullptr; // graph result adopted as static training graph
     enum ggml_type     fake_quant_type = GGML_TYPE_COUNT; // QAD: quantize params in the forward pass (STE)
     // per-tensor shadow of the master weights used by fake-quant (keyed by tensor pointer)
     std::unordered_map<struct ggml_tensor *, std::vector<uint8_t>> fq_master;

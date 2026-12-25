@@ -4746,6 +4746,17 @@ void llama_context::opt_epoch_iter(
 
     memory->clear(true);
 
+    // static graphs: build the forward/backward/optimizer graphs once on the
+    // first ubatch, then refresh inputs and reuse them; all ubatches share
+    // the same shape (n_batch % n_ubatch == 0)
+    // static graphs capture the state tensors of the first ubatch, so they
+    // are only valid when no recurrent/hybrid memory advances state per ubatch
+    const bool use_static_graphs = std::getenv("FT_STATIC_GRAPHS") != nullptr &&
+                                   std::string(std::getenv("FT_STATIC_GRAPHS")) != "0" &&
+                                   !llm_arch_is_recurrent(model.arch) && !llm_arch_is_hybrid(model.arch);
+    llm_graph_result * static_res = opt_static_res;
+    bool              static_adopted = static_res != nullptr;
+
     for (uint32_t pos_ctx = 0; pos_ctx < n_ctx; pos_ctx += n_batch) {
         batch.clear();
         for (uint32_t pos_batch = 0; pos_batch < n_batch; ++pos_batch) {
@@ -4795,18 +4806,25 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = static_adopted ? static_res : get_gf_res_prev();
+            struct ggml_context * ctx_compute_opt = nullptr;
 
-            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+            if (static_adopted) {
+                // graph inputs cache a pointer to the memory context, which is
+                // recreated per ubatch; refresh it (shapes are unchanged)
+                const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+                (void) res->can_reuse(gparams);
+            }
 
-            // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
-            res->reset();
+            if (!static_adopted) {
+                const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
-            auto * gf = model.build_graph(gparams);
+                // the optimizer graph is allocated outside sched, so the next decode must rebuild
+                gf_res_prev_active = nullptr;
+                res->reset();
 
-            struct ggml_context * ctx_compute_opt;
-            {
+                auto * gf = model.build_graph(gparams);
+
                 const size_t size_gf = ggml_graph_size(gf);
                 const size_t size_meta = 4*size_gf*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(size_gf, /*grads = */ true);
                 struct ggml_init_params params = {
@@ -4815,8 +4833,17 @@ void llama_context::opt_epoch_iter(
                     /*.no_alloc   =*/ true,
                 };
                 ctx_compute_opt = ggml_init(params);
+
+                if (use_static_graphs) {
+                    ggml_opt_adopt_static(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
+                    static_res     = res;
+                    static_adopted = true;
+                    opt_static_res = res;
+                    ctx_compute_opt = nullptr; // owned by the static graphs
+                } else {
+                    ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
+                }
             }
-            ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
             ggml_opt_alloc(opt_ctx, train);
 
             res->set_inputs(&ubatch);
@@ -4920,7 +4947,9 @@ void llama_context::opt_epoch_iter(
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
-            ggml_free(ctx_compute_opt);
+            if (ctx_compute_opt) {
+                ggml_free(ctx_compute_opt);
+            }
 
             pos_batch += ubatch.n_tokens;
         } while (mctx->next());
@@ -4934,7 +4963,9 @@ void llama_context::opt_epoch(
         int64_t                   idata_split,
         ggml_opt_epoch_callback   callback_train,
         ggml_opt_epoch_callback   callback_eval) {
-    const uint32_t n_ctx    = this->n_ctx();
+    // the datapoint size (dataset ne[0]) may be smaller than the context:
+    // e.g. --ft-jsonl sizes datapoints to the longest record, not to -c
+    const uint32_t n_ctx    = (uint32_t) ggml_opt_dataset_data(dataset)->ne[0];
     const uint32_t n_batch  = std::min(cparams.n_batch,  n_ctx);
     const uint32_t n_ubatch = std::min(cparams.n_ubatch, n_batch);
     const  int64_t ndata    = ggml_opt_dataset_ndata(dataset);

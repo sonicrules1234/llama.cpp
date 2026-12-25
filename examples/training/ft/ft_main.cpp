@@ -183,7 +183,7 @@ int main(int argc, char ** argv) {
     }
 
     struct llama_opt_params lopt_params {
-        /*n_ctx_train =*/ 0,
+        /*n_ctx_train =*/ (uint32_t) ggml_opt_dataset_data(dataset)->ne[0],
         /*param_filter =*/ llama_opt_param_filter_all,
         /*param_filter_ud =*/ nullptr,
         /*get_opt_pars =*/ common_opt_lr_pars,
