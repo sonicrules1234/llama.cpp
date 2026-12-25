@@ -108,3 +108,20 @@ Each record becomes one datapoint (padded to `-c`); only the
 completion/answer tokens carry labels — prompt tokens are masked
 (`labels_sparse = -1`). Records longer than `-c` are skipped. `--file`
 text training is unchanged.
+
+## Checkpoints and resume
+
+`--ft-checkpoint DIR` saves after each completed epoch: the weights
+(`adapter.gguf` for qlora, `model.gguf` otherwise), the optimizer state
+(`opt.bin`: AdamW momenta and step counter), and a `meta` file written
+last, which marks the checkpoint complete.
+
+`--ft-resume DIR` restores the weights and optimizer state, skips the
+completed epochs, and continues with the same total `--epochs`. For
+full-parameter training `--model` is optional on resume (the checkpoint
+model is used); for qlora the checkpoint adapter is loaded instead of
+generating a fresh one. Future checkpoints are written back to the
+resume dir unless `--ft-checkpoint` is given separately. Checkpoints
+are taken at epoch boundaries only; the per-epoch dataset permutation
+is not restored, so a resumed run is not bit-identical to an
+uninterrupted one.

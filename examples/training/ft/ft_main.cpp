@@ -18,6 +18,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "ft_checkpoint.h"
 #include "ft_config.h"
 #include "ft_jsonl.h"
 #include "ft_lora.h"
@@ -37,6 +38,25 @@ static bool arch_is_dflash(llama_model * model) {
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+    // --ft-resume on a full-FT checkpoint replaces the model, so --model is
+    // optional there: inject the checkpoint model if the user omitted it
+    std::string resume_dir;
+    bool have_model = false, is_qlora = false;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--ft-resume") == 0) resume_dir = argv[++i];
+        if (std::strcmp(argv[i], "--ft-mode") == 0 && std::strcmp(argv[++i], "qlora") == 0) is_qlora = true;
+        if (std::strcmp(argv[i], "--model") == 0) have_model = true;
+    }
+    std::vector<char *> argv2;
+    if (!resume_dir.empty() && !is_qlora && !have_model) {
+        argv2.assign(argv, argv + argc);
+        static std::string model_flag = "--model";
+        static std::string model_val = resume_dir + "/model.gguf";
+        argv2.push_back((char *) model_flag.c_str());
+        argv2.push_back((char *) model_val.c_str());
+        argv = argv2.data();
+        argc = (int) argv2.size();
+    }
     common_params params;
     params.escape = false;
     common_init();
@@ -80,6 +100,31 @@ int main(int argc, char ** argv) {
     }
     if (params.cache_type_k != GGML_TYPE_F32) params.cache_type_k = GGML_TYPE_F32;
     if (params.cache_type_v != GGML_TYPE_F32) params.cache_type_v = GGML_TYPE_F32;
+
+    ft::CheckpointInfo resume_info;
+    std::string checkpoint_dir = params.ft_checkpoint.empty() ? params.ft_resume : params.ft_checkpoint;
+    if (!params.ft_resume.empty()) {
+        if (!ft::read_checkpoint_meta(params.ft_resume, resume_info)) {
+            LOG_ERR("ft: no complete checkpoint in %s (missing or corrupt meta)\n", params.ft_resume.c_str());
+            return 1;
+        }
+        if (resume_info.mode != ft::mode_name(cfg.mode)) {
+            LOG_ERR("ft: checkpoint mode %s does not match --ft-mode %s\n", resume_info.mode.c_str(), params.ft_mode.c_str());
+            return 1;
+        }
+        if ((unsigned) resume_info.epoch_done >= params.lr.epochs) {
+            LOG_ERR("ft: checkpoint already finished all %u epochs\n", params.lr.epochs);
+            return 1;
+        }
+        LOG_INF("ft: resuming from %s at epoch %d (optimizer state restored)\n", params.ft_resume.c_str(), resume_info.epoch_done);
+        if (cfg.mode == ft::Mode::QLORA) {
+            if (params.lora_adapters.empty()) {
+                params.lora_adapters.push_back({ft::checkpoint_weights_path(params.ft_resume, cfg.mode), 1.0f, "", ""});
+            }
+        } else {
+            params.model.path = ft::checkpoint_weights_path(params.ft_resume, cfg.mode);
+        }
+    }
 
     if (cfg.mode == ft::Mode::QLORA && params.lora_adapters.empty()) {
         if (params.model.path.empty() || params.out_file.empty()) {
@@ -148,17 +193,47 @@ int main(int argc, char ** argv) {
         /*fake_quant_type =*/ cfg.mode == ft::Mode::QAD_NVFP4 ? GGML_TYPE_NVFP4 : GGML_TYPE_COUNT,
     };
     llama_opt_init(ctx, model, lopt_params);
+    if (!params.ft_resume.empty()) {
+        if (!llama_opt_load_state(ctx, ft::checkpoint_opt_path(params.ft_resume).c_str())) {
+            LOG_ERR("ft: failed to load optimizer state from %s\n", params.ft_resume.c_str());
+            return 1;
+        }
+    }
     const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
     ggml_opt_result_t result_train = ggml_opt_result_init();
     ggml_opt_result_t result_eval  = ggml_opt_result_init();
 
-    for (int epoch = 0; epoch < params.lr.epochs; ++epoch) {
+    if (!checkpoint_dir.empty() && !ft::make_dir(checkpoint_dir)) {
+        LOG_ERR("ft: cannot create checkpoint dir %s\n", checkpoint_dir.c_str());
+        return 1;
+    }
+    const int start_epoch = params.ft_resume.empty() ? 0 : resume_info.epoch_done;
+    for (int epoch = start_epoch; epoch < params.lr.epochs; ++epoch) {
         params.lr.epoch = epoch;
         llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split,
                         ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
         fprintf(stderr, "\n");
         ggml_opt_result_reset(result_train);
         ggml_opt_result_reset(result_eval);
+        if (!checkpoint_dir.empty()) {
+            // weights first, optimizer state second, meta last (meta marks completeness)
+            bool ok = false;
+            if (cfg.mode == ft::Mode::QLORA) {
+                ok = !llama_init->lora().empty() &&
+                     ft::save_lora_adapter(llama_init->lora().front().get(),
+                                           ft::checkpoint_weights_path(checkpoint_dir, cfg.mode));
+            } else {
+                llama_model_save_to_file(model, ft::checkpoint_weights_path(checkpoint_dir, cfg.mode).c_str());
+                ok = true;
+            }
+            ok = ok && llama_opt_save_state(ctx, ft::checkpoint_opt_path(checkpoint_dir).c_str());
+            ok = ok && ft::write_checkpoint_meta(checkpoint_dir, epoch + 1, ft::mode_name(cfg.mode));
+            if (!ok) {
+                LOG_ERR("ft: checkpoint after epoch %d failed\n", epoch + 1);
+                return 1;
+            }
+            LOG_INF("ft: checkpointed epoch %d/%u to %s\n", epoch + 1, params.lr.epochs, checkpoint_dir.c_str());
+        }
     }
     ggml_opt_result_free(result_train);
     ggml_opt_result_free(result_eval);

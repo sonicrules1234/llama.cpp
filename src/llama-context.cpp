@@ -5730,6 +5730,34 @@ void llama_opt_init(struct llama_context * ctx, struct llama_model * model, stru
     ctx->opt_init(model, lopt_params);
 }
 
+bool llama_context::opt_save_state(const char * path) {
+    if (!opt_ctx) {
+        return false;
+    }
+    return ggml_opt_save_state(opt_ctx, path);
+}
+
+bool llama_context::opt_load_state(const char * path) {
+    if (!opt_ctx) {
+        return false;
+    }
+    return ggml_opt_load_state(opt_ctx, path);
+}
+
+bool llama_opt_save_state(struct llama_context * ctx, const char * path) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->opt_save_state(path);
+}
+
+bool llama_opt_load_state(struct llama_context * ctx, const char * path) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->opt_load_state(path);
+}
+
 void llama_opt_epoch(
         struct llama_context    * ctx,
         ggml_opt_dataset_t        dataset,

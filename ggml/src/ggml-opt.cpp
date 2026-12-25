@@ -7,12 +7,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cinttypes>
+#include <cstring>
 #include <map>
 #include <random>
 #include <set>
 #include <vector>
+
+static void ggml_opt_apply_pending_state(ggml_opt_context_t opt_ctx);
 
 struct ggml_opt_dataset {
     struct ggml_context   * ctx    = nullptr;
@@ -71,6 +75,17 @@ struct ggml_opt_context {
     struct ggml_tensor *          opt_step_params = nullptr; // Stores output of get_opt_pars.
 
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+
+    // optimizer state loaded before the momenta were allocated: applied on the
+    // next ggml_opt_alloc that creates grad_m / grad_v
+    struct pending_state_entry {
+        std::string          name;
+        std::vector<uint8_t> m; // F32, ggml_nbytes of the parameter
+        std::vector<uint8_t> v;
+    };
+    bool                      has_pending_state = false;
+    int64_t                   pending_iter      = 1;
+    std::vector<pending_state_entry> pending_state;
 };
 
 struct ggml_opt_result {
@@ -528,6 +543,10 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         }
     }
 
+    if (opt_ctx->has_pending_state) {
+        ggml_opt_apply_pending_state(opt_ctx);
+    }
+
     // gb_grad == graph backward gradients, forward pass, then backward pass to calculate gradients.
     opt_ctx->gb_grad = ggml_graph_dup(opt_ctx->ctx_compute, opt_ctx->gf, /*force_grads =*/ true);
     ggml_build_backward_expand(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->grad_accs.data());
@@ -924,6 +943,162 @@ void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx) {
         reported_nodes.insert(g->nodes[i]->name);
         if (printed++ >= 4) break;
     }
+}
+
+// ====== Optimizer state save / load ======
+//
+// File layout (all little-endian):
+//   magic "GGML_OPT1" (8 bytes), int64 iter, int32 optimizer,
+//   int64 n_entries, then per entry: int32 name_len, name bytes,
+//   int64 ne[4], int64 m_nbytes, m bytes, int64 v_nbytes, v bytes.
+// Entries with no momenta (SGD) are stored with m_nbytes = v_nbytes = 0.
+
+namespace {
+
+bool write_all(FILE * f, const void * data, size_t n) {
+    return n == 0 || std::fwrite(data, 1, n, f) == n;
+}
+
+template <typename T> bool write_one(FILE * f, const T & v) { return write_all(f, &v, sizeof(T)); }
+
+bool read_all(FILE * f, void * data, size_t n) {
+    return n == 0 || std::fread(data, 1, n, f) == n;
+}
+
+template <typename T> bool read_one(FILE * f, T & v) { return read_all(f, &v, sizeof(T)); }
+
+} // namespace
+
+static void ggml_opt_apply_pending_state(ggml_opt_context_t opt_ctx) {
+    if (!opt_ctx->has_pending_state || opt_ctx->grad_m.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < opt_ctx->grad_m.size(); ++i) {
+        if (!opt_ctx->grad_m[i] || !opt_ctx->grad_v[i]) {
+            continue;
+        }
+        const char * name = opt_ctx->grad_m[i]->name;
+        for (const auto & e : opt_ctx->pending_state) {
+            if (e.name == name) {
+                if ((int64_t) e.m.size() != ggml_nbytes(opt_ctx->grad_m[i]) ||
+                    (int64_t) e.v.size() != ggml_nbytes(opt_ctx->grad_v[i])) {
+                    GGML_ABORT("ggml_opt_load_state: size mismatch for %s", name);
+                }
+                ggml_backend_tensor_set(opt_ctx->grad_m[i], e.m.data(), 0, ggml_nbytes(opt_ctx->grad_m[i]));
+                ggml_backend_tensor_set(opt_ctx->grad_v[i], e.v.data(), 0, ggml_nbytes(opt_ctx->grad_v[i]));
+                break;
+            }
+        }
+    }
+    opt_ctx->iter = opt_ctx->pending_iter;
+    opt_ctx->pending_state.clear();
+    opt_ctx->has_pending_state = false;
+}
+
+bool ggml_opt_save_state(ggml_opt_context_t opt_ctx, const char * path) {
+    if (!opt_ctx || opt_ctx->grad_m.empty()) {
+        fprintf(stderr, "ggml_opt_save_state: optimizer state not allocated yet (no backward graph built)\n");
+        return false;
+    }
+    FILE * f = std::fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "ggml_opt_save_state: cannot open %s\n", path);
+        return false;
+    }
+    const char magic[9] = {'G', 'G', 'M', 'L', '_', 'O', 'P', 'T', '1'};;
+    bool ok = write_all(f, magic, 9) && write_one(f, opt_ctx->iter) &&
+              write_one(f, (int32_t) opt_ctx->optimizer);
+    int64_t n_entries = 0;
+    for (size_t i = 0; i < opt_ctx->grad_m.size(); ++i) {
+        if (opt_ctx->grad_m[i]) {
+            ++n_entries;
+        }
+    }
+    ok = ok && write_one(f, n_entries);
+    for (size_t i = 0; ok && i < opt_ctx->grad_m.size(); ++i) {
+        if (!opt_ctx->grad_m[i]) {
+            continue;
+        }
+        const int32_t name_len = (int32_t) std::strlen(opt_ctx->grad_m[i]->name);
+        ok = write_one(f, name_len) && write_all(f, opt_ctx->grad_m[i]->name, (size_t) name_len) &&
+             write_all(f, opt_ctx->grad_m[i]->ne, sizeof(opt_ctx->grad_m[i]->ne));
+        const int64_t m_nbytes = opt_ctx->grad_m[i] ? ggml_nbytes(opt_ctx->grad_m[i]) : 0;
+        const int64_t v_nbytes = opt_ctx->grad_v[i] ? ggml_nbytes(opt_ctx->grad_v[i]) : 0;
+        ok = ok && write_one(f, m_nbytes) && write_one(f, v_nbytes);
+        if (ok && m_nbytes > 0) {
+            std::vector<uint8_t> buf((size_t) m_nbytes);
+            ggml_backend_tensor_get(opt_ctx->grad_m[i], buf.data(), 0, m_nbytes);
+            ok = write_all(f, buf.data(), buf.size());
+        }
+        if (ok && v_nbytes > 0) {
+            std::vector<uint8_t> buf((size_t) v_nbytes);
+            ggml_backend_tensor_get(opt_ctx->grad_v[i], buf.data(), 0, v_nbytes);
+            ok = write_all(f, buf.data(), buf.size());
+        }
+    }
+    std::fclose(f);
+    if (!ok) {
+        fprintf(stderr, "ggml_opt_save_state: failed writing %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+bool ggml_opt_load_state(ggml_opt_context_t opt_ctx, const char * path) {
+    if (!opt_ctx) {
+        return false;
+    }
+    FILE * f = std::fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "ggml_opt_load_state: cannot open %s\n", path);
+        return false;
+    }
+    char magic[9] = {};
+    int64_t iter = 1;
+    int32_t optimizer = 0;
+    int64_t n_entries = 0;
+    bool ok = read_all(f, magic, 9) && std::memcmp(magic, "GGML_OPT1", 9) == 0 &&
+              read_one(f, iter) && read_one(f, optimizer) && read_one(f, n_entries);
+    std::vector<ggml_opt_context::pending_state_entry> entries;
+    for (int64_t e = 0; ok && e < n_entries; ++e) {
+        int32_t name_len = 0;
+        ok = read_one(f, name_len) && name_len > 0 && name_len < 1024;
+        std::string name;
+        if (ok) {
+            name.resize((size_t) name_len);
+            ok = read_all(f, name.data(), (size_t) name_len);
+        }
+        int64_t ne[GGML_MAX_DIMS] = {};
+        int64_t m_nbytes = 0, v_nbytes = 0;
+        ok = ok && read_all(f, ne, sizeof(ne)) && read_one(f, m_nbytes) && read_one(f, v_nbytes);
+        auto entry = ggml_opt_context::pending_state_entry{};
+        entry.name = name;
+        if (ok && m_nbytes > 0) {
+            entry.m.resize((size_t) m_nbytes);
+            ok = read_all(f, entry.m.data(), entry.m.size());
+        }
+        if (ok && v_nbytes > 0) {
+            entry.v.resize((size_t) v_nbytes);
+            ok = read_all(f, entry.v.data(), entry.v.size());
+        }
+        if (ok) {
+            entries.push_back(std::move(entry));
+        }
+    }
+    std::fclose(f);
+    if (!ok) {
+        fprintf(stderr, "ggml_opt_load_state: corrupt or truncated %s\n", path);
+        return false;
+    }
+    if ((enum ggml_opt_optimizer_type) optimizer != opt_ctx->optimizer) {
+        fprintf(stderr, "ggml_opt_load_state: optimizer mismatch in %s\n", path);
+        return false;
+    }
+    opt_ctx->pending_state = std::move(entries);
+    opt_ctx->pending_iter = iter;
+    opt_ctx->has_pending_state = true;
+    ggml_opt_apply_pending_state(opt_ctx);
+    return true;
 }
 
 void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {

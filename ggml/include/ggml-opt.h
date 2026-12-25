@@ -191,6 +191,14 @@ extern "C" {
     // debug: scan the backward graph's grad tensors for non-finite values, print first few
     GGML_API void ggml_opt_debug_check_grads(ggml_opt_context_t opt_ctx);
 
+    // serialize optimizer state (AdamW momenta, step counter) to a file; requires
+    // at least one ggml_opt_alloc with backward so the momenta are allocated
+    GGML_API bool ggml_opt_save_state(ggml_opt_context_t opt_ctx, const char * path);
+    // restore optimizer state from a file; if the momenta are not allocated yet
+    // (no backward graph built), the state is stashed and applied on the next
+    // ggml_opt_alloc that allocates them
+    GGML_API bool ggml_opt_load_state(ggml_opt_context_t opt_ctx, const char * path);
+
     // ############################################################################
     // ## The high-level functions start here. They do not depend on any private ##
     // ## functions or structs and can be copied to and adapted for user code.   ##

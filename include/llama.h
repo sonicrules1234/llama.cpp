@@ -1785,6 +1785,11 @@ extern "C" {
 
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
 
+    // save / restore optimizer state (AdamW momenta and step counter) for
+    // checkpoint / resume; save requires at least one training step to have run
+    LLAMA_API bool llama_opt_save_state(struct llama_context * lctx, const char * path);
+    LLAMA_API bool llama_opt_load_state(struct llama_context * lctx, const char * path);
+
     LLAMA_API void llama_opt_epoch(
             struct llama_context    * lctx,
             ggml_opt_dataset_t        dataset,

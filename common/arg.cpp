@@ -4763,6 +4763,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) { params.ft_allow_draft_only = true; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-dry-run"}, "validate config and device plan without training",
         [](common_params & params) { params.ft_dry_run = true; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-checkpoint"}, "DIR", "save weights and optimizer state to DIR after each epoch (for --ft-resume)",
+        [](common_params & params, const std::string & v) { params.ft_checkpoint = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-resume"}, "DIR", "resume training from a checkpoint dir written by --ft-checkpoint (skips completed epochs, restores optimizer state)",
+        [](common_params & params, const std::string & v) { params.ft_resume = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg(
         {"--check"},
         string_format("check rather than generate results (default: %s)", params.check ? "true" : "false"),

@@ -843,6 +843,8 @@ struct common_params {
     std::string ft_lora_targets = ""; // comma list: attn,ffn,all (default: all)
     bool        ft_allow_draft_only = false;
     bool        ft_dry_run      = false;
+    std::string ft_checkpoint   = ""; // save weights + optimizer state after each epoch
+    std::string ft_resume       = ""; // resume from a checkpoint dir written by --ft-checkpoint
 };
 
 // call once at the start of a program if it uses libcommon
