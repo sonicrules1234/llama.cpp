@@ -12,16 +12,18 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
+    const ggml_type b_type;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, non_cont);
+        return VARS_TO_STR4(type, ne_a, ne_b, non_cont) + "," + ggml_type_name(b_type);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont) {}
+            bool non_cont = false,
+            ggml_type b_type = GGML_TYPE_F32)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), b_type(b_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -31,7 +33,7 @@ struct test_ssm_conv : public test_case {
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
-        ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        ggml_tensor * b   = ggml_new_tensor(ctx, b_type, 4, ne_b.data());
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -337,14 +339,15 @@ struct test_gated_delta_net_grad : public test_case {
     const ggml_type qkv_type;
     const int64_t v_head_count;
     const float g_min, g_max;
+    const float state_scale;
 
     std::string vars() override {
         return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, kda, K) + "," + ggml_type_name(qkv_type);
     }
 
     test_gated_delta_net_grad(int64_t head_count = 2, int64_t head_size = 4, int64_t n_seq_tokens = 3,
-            int64_t n_seqs = 1, bool kda = false, int64_t K = 1, ggml_type qkv_type = GGML_TYPE_F32, int64_t v_head_count = 0, float g_min = -1.0f, float g_max = -0.1f)
-        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K), qkv_type(qkv_type), v_head_count(v_head_count == 0 ? head_count : v_head_count), g_min(g_min), g_max(g_max) {}
+            int64_t n_seqs = 1, bool kda = false, int64_t K = 1, ggml_type qkv_type = GGML_TYPE_F32, int64_t v_head_count = 0, float g_min = -1.0f, float g_max = -0.1f, float state_scale = 0.5f)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), K(K), qkv_type(qkv_type), v_head_count(v_head_count == 0 ? head_count : v_head_count), g_min(g_min), g_max(g_max), state_scale(state_scale) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q     = ggml_new_tensor_4d(ctx, qkv_type, head_size, head_count, n_seq_tokens, n_seqs);
@@ -371,6 +374,8 @@ struct test_gated_delta_net_grad : public test_case {
                 init_tensor_uniform(t, g_min, g_max);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.1f, 0.9f);
+            } else if (strcmp(t->name, "state") == 0) {
+                init_tensor_uniform(t, -state_scale, state_scale);
             } else {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             }
@@ -611,6 +616,16 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // T = d_conv (ubatch of d_conv tokens): sx length = 2*d_conv - 1
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 256, 1, 1}, {4, 256, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 4, 256, 1, 1}, {4, 256, 1, 1}));
+    // quantized conv kernel (DaisyRose ssm_conv1d is Q5_K), T=1 and T=4
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4, 256, 1, 1}, {4, 256, 1, 1}, false, GGML_TYPE_Q5_K));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 4, 256, 1, 1}, {4, 256, 1, 1}, false, GGML_TYPE_Q5_K));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 256, 1, 1}, {4, 256, 1, 1}, false, GGML_TYPE_Q5_K));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 3, 256, 1, 1}, {4, 256, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 3, 256, 1, 1}, {4, 256, 1, 1}, false, GGML_TYPE_Q5_K));
+
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
@@ -686,6 +701,13 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -10.0f, -1.0f));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_F32, 48, -10.0f, -1.0f));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -20.0f, -1.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 4, 1, false, 1, GGML_TYPE_BF16, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 4, 1, false, 1, GGML_TYPE_F32, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 8, 1, false, 1, GGML_TYPE_BF16, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 2, 1, false, 1, GGML_TYPE_BF16, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 3, 1, false, 1, GGML_TYPE_BF16, 48));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 50.0f));
+    test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_BF16, 48, -1.0f, -0.1f, 500.0f));
     test_cases.emplace_back(new test_gated_delta_net_grad(16, 128, 1, 1, false, 1, GGML_TYPE_F32, 48));
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));

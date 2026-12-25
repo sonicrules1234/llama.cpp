@@ -1166,6 +1166,28 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
     galloc->alloc_gen = galloc->pool->gen;
 
+    // a tensor that needs allocation but whose previous assignment was marked
+    // invalid (pre-allocated at reserve time) means the assignment is stale:
+    // the tensor was rebuilt since (e.g. a fresh opt_step_params), so re-reserve
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        if (!graph->nodes[i]->data && !graph->nodes[i]->view_src && node_alloc->dst.buffer_id < 0) {
+            return false;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = graph->nodes[i]->src[j];
+            if (src && !src->data && !src->view_src && node_alloc->src[j].buffer_id < 0) {
+                return false;
+            }
+        }
+    }
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+        if (!leaf->data && !leaf->view_src && galloc->leaf_allocs[i].leaf.buffer_id < 0) {
+            return false;
+        }
+    }
+
     // allocate the graph tensors from the previous assignments
     // leafs
     for (int i = 0; i < graph->n_leafs; i++) {
