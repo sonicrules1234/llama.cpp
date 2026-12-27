@@ -846,6 +846,7 @@ struct common_params {
     bool        ft_dry_run      = false;
     std::string ft_checkpoint   = ""; // save weights + optimizer state after each epoch
     std::string ft_resume       = ""; // resume from a checkpoint dir written by --ft-checkpoint
+    float       ft_loss_scale   = 1.0f; // multiplies the loss before the backward pass (AdamW is scale-invariant)
 };
 
 // call once at the start of a program if it uses libcommon

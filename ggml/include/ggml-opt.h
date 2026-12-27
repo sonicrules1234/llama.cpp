@@ -127,6 +127,10 @@ extern "C" {
 
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
+
+        float loss_scale; // multiplies the loss before the backward pass; 1.0 = off.
+                          // scales all grads by the same factor (AdamW is scale-invariant)
+                          // to keep the backward in F32 range on ill-conditioned models
     };
 
     // get parameters for an optimization context with defaults set where possible

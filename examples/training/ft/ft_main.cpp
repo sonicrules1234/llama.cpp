@@ -191,6 +191,7 @@ int main(int argc, char ** argv) {
         /*optimizer_type =*/ params.optimizer,
         /*train_lora =*/ cfg.mode == ft::Mode::QLORA,
         /*fake_quant_type =*/ cfg.mode == ft::Mode::QAD_NVFP4 ? GGML_TYPE_NVFP4 : GGML_TYPE_COUNT,
+        /*loss_scale =*/ params.ft_loss_scale,
     };
     llama_opt_init(ctx, model, lopt_params);
     if (!params.ft_resume.empty()) {

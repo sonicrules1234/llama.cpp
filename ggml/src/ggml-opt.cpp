@@ -76,6 +76,7 @@ struct ggml_opt_context {
     struct ggml_tensor *          opt_step_params = nullptr; // Stores output of get_opt_pars.
 
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+    float loss_scale = 1.0f;
 
     // optimizer state loaded before the momenta were allocated: applied on the
     // next ggml_opt_alloc that creates grad_m / grad_v
@@ -274,6 +275,7 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars    =*/ ggml_opt_get_default_optimizer_params,
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
+        /*loss_scale      =*/ 1.0f,
     };
 }
 
@@ -494,6 +496,9 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             break;
         }
     }
+    if (opt_ctx->loss_scale != 1.0f) {
+        opt_ctx->loss = ggml_scale(ctx_results, opt_ctx->loss, opt_ctx->loss_scale);
+    }
     ggml_set_output(opt_ctx->loss);
     ggml_set_loss(opt_ctx->loss);
     ggml_build_forward_expand(opt_ctx->gf, opt_ctx->loss);
@@ -626,6 +631,7 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->get_opt_pars     = params.get_opt_pars;
     result->get_opt_pars_ud  = params.get_opt_pars_ud;
     result->optimizer        = params.optimizer;
+    result->loss_scale       = params.loss_scale > 0.0f ? params.loss_scale : 1.0f;
 
     GGML_ASSERT(result->opt_period >= 1);
 
@@ -1262,7 +1268,7 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     GGML_ASSERT(opt_ctx->loss->type == GGML_TYPE_F32);
     float loss;
     ggml_backend_tensor_get(opt_ctx->loss, &loss, 0, ggml_nbytes(opt_ctx->loss));
-    result->loss.push_back(loss);
+    result->loss.push_back(loss / opt_ctx->loss_scale);
 
     if (opt_ctx->pred) {
         GGML_ASSERT(opt_ctx->pred->type == GGML_TYPE_I32);

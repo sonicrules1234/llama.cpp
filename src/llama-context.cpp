@@ -4667,6 +4667,7 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
+    opt_params.loss_scale      = lopt_params.loss_scale > 0.0f ? lopt_params.loss_scale : 1.0f;
     fake_quant_type = lopt_params.fake_quant_type == GGML_TYPE_F32 ? GGML_TYPE_COUNT : lopt_params.fake_quant_type;
     opt_ctx = ggml_opt_init(opt_params);
 

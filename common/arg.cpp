@@ -4769,6 +4769,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & v) { params.ft_checkpoint = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg({"--ft-resume"}, "DIR", "resume training from a checkpoint dir written by --ft-checkpoint (skips completed epochs, restores optimizer state)",
         [](common_params & params, const std::string & v) { params.ft_resume = v; }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
+    add_opt(common_arg({"--ft-loss-scale"}, "S", "multiply the loss before the backward pass (default: 1.0); use a value < 1 on ill-conditioned models whose grads overflow F32 at large ubatch sizes",
+        [](common_params & params, const std::string & v) { params.ft_loss_scale = std::stof(v); }).set_examples({LLAMA_EXAMPLE_FINETUNE}));
     add_opt(common_arg(
         {"--check"},
         string_format("check rather than generate results (default: %s)", params.check ? "true" : "false"),
