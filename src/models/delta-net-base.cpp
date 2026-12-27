@@ -192,6 +192,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+    inp->register_head_view(hist_dst, hist_all->nb[2]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
 
     return conv_input;
@@ -251,6 +252,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+    inp->register_head_view(state_dst, row_size);
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
@@ -260,6 +262,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
             ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
                     kv_head*c->nb[3] + t0*c->nb[2]);
+            inp->register_head_view(dst, c->nb[3]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
         };
 
@@ -315,10 +318,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
-    ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, new_state,
-                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all));
+    inp->register_head_view(state_dst, hparams.n_embd_s() * ggml_element_size(ssm_states_all));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     return output;
 }

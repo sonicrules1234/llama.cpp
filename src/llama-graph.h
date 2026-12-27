@@ -373,6 +373,19 @@ public:
 
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+
+    // views into state buffers whose offset depends on the current head slot;
+    // refreshed in can_reuse so a reused graph writes to the current slot
+    struct head_view {
+        ggml_tensor * view;
+        size_t        head_stride;   // bytes per head slot
+        uint32_t      head_at_build;
+        size_t        offs_at_build;
+    };
+    std::vector<head_view> head_views;
+
+    void register_head_view(ggml_tensor * view, size_t head_stride);
+    void refresh_head_views(uint32_t new_head);
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

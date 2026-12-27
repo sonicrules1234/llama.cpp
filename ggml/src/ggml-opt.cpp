@@ -344,7 +344,10 @@ static ggml_cgraph * dup_graph(ggml_context * ctx, ggml_cgraph * src) {
 // spread over several devices does not need all optimizer state on backend 0.
 static void ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
     std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> groups;
-    auto fallback = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+    // inputs/labels/loss default to the last backend (CPU) in normal scheduling;
+    // allocating them on an accelerator breaks split-copy refresh for the
+    // graph copies made by ggml_opt_alloc in static mode
+    auto fallback = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, ggml_backend_sched_get_n_backends(opt_ctx->backend_sched) - 1));
     auto buft_for_node = [&](ggml_tensor * node) -> ggml_backend_buffer_type_t {
         return node->buffer ? ggml_backend_buffer_get_type(node->buffer) : fallback;
     };
@@ -645,6 +648,25 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     return result;
 }
 
+static void ggml_opt_alloc_input_leafs(ggml_opt_context_t opt_ctx, struct ggml_cgraph * gf) {
+    std::vector<struct ggml_tensor *> input_leafs;
+    for (int i = 0; i < gf->n_leafs; ++i) {
+        if ((gf->leafs[i]->flags & GGML_TENSOR_FLAG_INPUT) && gf->leafs[i]->view_src == nullptr && gf->leafs[i]->data == nullptr) {
+            input_leafs.push_back(gf->leafs[i]);
+        }
+    }
+    if (input_leafs.empty()) {
+        return;
+    }
+    // input leafs default to the last backend (CPU) in normal scheduling;
+    // allocating them on an accelerator breaks device affinity for
+    // consumers whose pre-allocated views live on another device
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, ggml_backend_sched_get_n_backends(opt_ctx->backend_sched) - 1));
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(buft, input_leafs.data(), (int) input_leafs.size());
+    GGML_ASSERT(buf && "ggml_opt_adopt_static: failed to allocate input leafs");
+    opt_ctx->buf_statics.push_back(buf);
+}
+
 void ggml_opt_adopt_static(
         ggml_opt_context_t    opt_ctx,
         struct ggml_context * ctx_compute,
@@ -662,26 +684,8 @@ void ggml_opt_adopt_static(
     opt_ctx->static_graphs    = true;
     opt_ctx->adopted_static   = true;
     ggml_opt_build(opt_ctx);
-
-    {
-        std::vector<struct ggml_tensor *> input_leafs;
-        for (int i = 0; i < gf->n_leafs; ++i) {
-            if ((gf->leafs[i]->flags & GGML_TENSOR_FLAG_INPUT) && gf->leafs[i]->view_src == nullptr && gf->leafs[i]->data == nullptr) {
-                input_leafs.push_back(gf->leafs[i]);
-            }
-        }
-        if (!input_leafs.empty()) {
-            // input leafs default to the last backend (CPU) in normal scheduling;
-            // allocating them on an accelerator breaks device affinity for
-            // consumers whose pre-allocated views live on another device
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, ggml_backend_sched_get_n_backends(opt_ctx->backend_sched) - 1));
-            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(buft, input_leafs.data(), (int) input_leafs.size());
-            GGML_ASSERT(buf && "ggml_opt_adopt_static: failed to allocate input leafs");
-            opt_ctx->buf_statics.push_back(buf);
-        }
-    }
+    ggml_opt_alloc_input_leafs(opt_ctx, gf);
 }
-
 void ggml_opt_free(ggml_opt_context_t opt_ctx) {
     if (opt_ctx == nullptr) {
         return;

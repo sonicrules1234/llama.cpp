@@ -611,6 +611,23 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     }
 }
 
+void llm_graph_input_rs::register_head_view(ggml_tensor * view, size_t head_stride) {
+    head_views.push_back({view, head_stride, head, view->view_offs});
+}
+
+void llm_graph_input_rs::refresh_head_views(uint32_t new_head) {
+    // the head slot advances per ubatch: move the registered state write
+    // views to the current slot instead of rebuilding the graph
+    for (auto & hv : head_views) {
+        const int64_t const_offs = (int64_t) hv.offs_at_build - (int64_t) hv.head_at_build * (int64_t) hv.head_stride;
+        hv.view->view_offs = (size_t) (const_offs + (int64_t) new_head * (int64_t) hv.head_stride);
+        if (hv.view->view_src && hv.view->view_src->data) {
+            hv.view->data = (char *) hv.view->view_src->data + hv.view->view_offs;
+        }
+    }
+    head = new_head;
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -622,7 +639,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= head == mctx->get_head();
+    if (res) {
+        refresh_head_views(mctx->get_head());
+    }
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
@@ -1351,7 +1370,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
+    if (res) {
+        inp_rs->refresh_head_views(mctx->get_recr()->get_head());
+    }
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
@@ -1399,7 +1420,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
+    if (res) {
+        inp_rs->refresh_head_views(mctx->get_recr()->get_head());
+    }
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
@@ -1473,7 +1496,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
+    if (res) {
+        inp_rs->refresh_head_views(mctx->get_recr()->get_head());
+    }
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
@@ -1561,7 +1586,9 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
+    if (res) {
+        inp_rs->refresh_head_views(mctx->get_recr()->get_head());
+    }
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
@@ -1721,8 +1748,8 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
-    for (auto & input : inputs) {
-        const bool cur = input->can_reuse(params);
+    for (size_t ii = 0; ii < inputs.size(); ++ii) {
+        const bool cur = inputs[ii]->can_reuse(params);
 
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
@@ -4443,6 +4470,7 @@ void llm_graph_context::build_conv_state_store(
                 n_cols*channels, n_seqs,
                 row_size, cell_offs);
 
+        inp->register_head_view(cell, row_size);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
         return;
     }
@@ -4476,6 +4504,7 @@ void llm_graph_context::build_conv_state_store(
             (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
             cell_offs);
 
+    inp->register_head_view(slots, row_size);
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
 }
 
