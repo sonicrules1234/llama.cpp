@@ -4741,7 +4741,10 @@ void llama_context::opt_epoch_iter(
         int64_t                          ndata_in_loop,
         int64_t                          t_loop_start) {
     GGML_ASSERT(opt_ctx);
-    const uint32_t n_ctx    = llama_model_n_ctx_train(&model);
+    // the datapoint size comes from the dataset, not n_ctx_train (set once at
+    // opt_init to the largest bucket), so length-bucketed datasets each train
+    // at their own size
+    const uint32_t n_ctx    = (uint32_t) ggml_opt_dataset_data(dataset)->ne[0];
     const uint32_t n_batch  = std::min(this->n_batch(),  n_ctx);
     const uint32_t n_ubatch = std::min(this->n_ubatch(), n_batch);
 

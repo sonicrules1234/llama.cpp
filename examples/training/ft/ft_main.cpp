@@ -26,7 +26,9 @@
 
 #include <clocale>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -171,19 +173,23 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    ggml_opt_dataset_t dataset = nullptr;
+    std::vector<ggml_opt_dataset_t> datasets;
     if (!params.ft_jsonl.empty()) {
         std::string err;
-        dataset = ft::build_jsonl_dataset(ctx, params, params.ft_jsonl, err);
-        if (!dataset) { LOG_ERR("ft: %s\n", err.c_str()); return 1; }
+        datasets = ft::build_jsonl_datasets(ctx, params, params.ft_jsonl, err);
+        if (datasets.empty()) { LOG_ERR("ft: %s\n", err.c_str()); return 1; }
     } else {
         std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
         if (tokens.empty()) { LOG_ERR("ft: no training tokens (use --file or --ft-jsonl)\n"); return 1; }
-        dataset = common_opt_dataset_init(ctx, tokens, llama_n_ctx(ctx) / 2);
+        datasets.push_back(common_opt_dataset_init(ctx, tokens, llama_n_ctx(ctx) / 2));
     }
+    // opt_init needs one n_ctx_train; the largest datapoint works, each
+    // bucket trains at its own dataset size in opt_epoch_iter
+    int64_t n_ctx_train = 0;
+    for (auto d : datasets) n_ctx_train = std::max<int64_t>(n_ctx_train, ggml_opt_dataset_data(d)->ne[0]);
 
     struct llama_opt_params lopt_params {
-        /*n_ctx_train =*/ (uint32_t) ggml_opt_dataset_data(dataset)->ne[0],
+        /*n_ctx_train =*/ (uint32_t) n_ctx_train,
         /*param_filter =*/ llama_opt_param_filter_all,
         /*param_filter_ud =*/ nullptr,
         /*get_opt_pars =*/ common_opt_lr_pars,
@@ -200,7 +206,6 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
-    const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
     ggml_opt_result_t result_train = ggml_opt_result_init();
     ggml_opt_result_t result_eval  = ggml_opt_result_init();
 
@@ -211,9 +216,18 @@ int main(int argc, char ** argv) {
     const int start_epoch = params.ft_resume.empty() ? 0 : resume_info.epoch_done;
     for (int epoch = start_epoch; epoch < params.lr.epochs; ++epoch) {
         params.lr.epoch = epoch;
-        llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split,
-                        ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
-        fprintf(stderr, "\n");
+        // visit length buckets in a per-epoch shuffled order (dataset order
+        // within a bucket is fixed), so training is not short-then-long
+        std::vector<size_t> order(datasets.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::shuffle(order.begin(), order.end(), std::mt19937(0x9e3779b9u + (unsigned) epoch));
+        for (size_t oi : order) {
+            ggml_opt_dataset_t dataset = datasets[oi];
+            const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
+            llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split,
+                            ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
+            fprintf(stderr, "\n");
+        }
         ggml_opt_result_reset(result_train);
         ggml_opt_result_reset(result_eval);
         if (!checkpoint_dir.empty()) {
@@ -238,6 +252,7 @@ int main(int argc, char ** argv) {
     }
     ggml_opt_result_free(result_train);
     ggml_opt_result_free(result_eval);
+    for (auto d : datasets) ggml_opt_dataset_free(d);
 
     if (params.out_file.empty()) { LOG_ERR("ft: --output required\n"); return 1; }
     if (cfg.mode == ft::Mode::QLORA) {
