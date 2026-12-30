@@ -32,7 +32,7 @@
 // recomputes its own row with no cross-thread dependency beyond the shared a, k, v loads.
 
 template <typename T_in, int S_v>
-__global__ void __launch_bounds__(S_v, 1)
+__global__ void __launch_bounds__(S_v)
 gated_delta_net_back_cuda(
         const T_in * __restrict__ q,     const T_in * __restrict__ k,     const T_in * __restrict__ v,
         const float * __restrict__ g,     const float * __restrict__ beta,  const float * __restrict__ s0,
@@ -65,10 +65,10 @@ gated_delta_net_back_cuda(
     const int64_t n_ck = (T + C - 1) / C;
     ckpt += (iv3 * H + iv1) * n_ck * SS;
     seg  += (iv3 * H + iv1) * (C + 3) * SS;
-    // S' for the current step and the dS carried backward, row j at X + j*S_v. Each row is
-    // touched only by its own thread, so they live in this block's global scratch (after the
-    // C + 1 segment states), not in shared memory: 2 x S_v^2 floats is 128 KB at S_v = 128,
-    // above the per-block shared-memory limit, and nothing here needs sharing across threads.
+    // S' for the current step and the dS carried backward, row j at X + j*S_v, in the
+    // block's global scratch (after the C + 1 segment states): each row is touched only
+    // by its own thread, and 2 x S_v^2 floats (128 KB at S_v = 128) exceeds the static
+    // shared-memory cap.
     float * Mp = seg + (C + 1) * SS;
     float * dM = Mp + SS;
 
@@ -108,12 +108,26 @@ gated_delta_net_back_cuda(
         __syncthreads();
         const float b = b_at(t);
         float u = 0.0f;
-        for (int i = 0; i < S_v; ++i) {
-            u += Mprev[i] * a_s[i] * k_s[i];
+        // rows are 16-byte aligned (base alloc + multiples of S_v floats, S_v >= 16)
+        #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+            const float4 mp = *reinterpret_cast<const float4 *>(Mprev + ii);
+            const float4 a4 = *reinterpret_cast<const float4 *>(&a_s[ii]);
+            const float4 k4 = *reinterpret_cast<const float4 *>(&k_s[ii]);
+            u += mp.x * a4.x * k4.x + mp.y * a4.y * k4.y + mp.z * a4.z * k4.z + mp.w * a4.w * k4.w;
         }
         const float delta = (v_s[j] - u) * b;
-        for (int i = 0; i < S_v; ++i) {
-            Mnext[i] = Mprev[i] * a_s[i] + k_s[i] * delta;
+        #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+            const float4 mp = *reinterpret_cast<const float4 *>(Mprev + ii);
+            const float4 a4 = *reinterpret_cast<const float4 *>(&a_s[ii]);
+            const float4 k4 = *reinterpret_cast<const float4 *>(&k_s[ii]);
+            float4 nxt;
+            nxt.x = mp.x * a4.x + k4.x * delta;
+            nxt.y = mp.y * a4.y + k4.y * delta;
+            nxt.z = mp.z * a4.z + k4.z * delta;
+            nxt.w = mp.w * a4.w + k4.w * delta;
+            *reinterpret_cast<float4 *>(Mnext + ii) = nxt;
         }
         __syncthreads();
     };
@@ -134,24 +148,27 @@ gated_delta_net_back_cuda(
     };
 
     // ---- forward, checkpointing every C tokens -----------------------------------------
-    for (int i = 0; i < S_v; ++i) {
-        seg[j * S_v + i] = s0_blk[j * S_v + i];
+    #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+        *reinterpret_cast<float4 *>(seg + j * S_v + ii) = *reinterpret_cast<const float4 *>(s0_blk + j * S_v + ii);
     }
     for (int64_t t = 0; t < T; ++t) {
         float * cur = seg + (t & 1) * SS + j * S_v;
         float * nxt = seg + ((t + 1) & 1) * SS + j * S_v;
         if (t % C == 0) {
             float * ck = ckpt + (t / C) * SS + j * S_v;
-            for (int i = 0; i < S_v; ++i) {
-                ck[i] = cur[i];
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                *reinterpret_cast<float4 *>(ck + ii) = *reinterpret_cast<const float4 *>(cur + ii);
             }
         }
         fwd_step(cur, nxt, t);
     }
 
     // ---- backward, carrying dM ---------------------------------------------------------
-    for (int i = 0; i < S_v; ++i) {
-        dM[j * S_v + i] = 0.0f;
+    #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+        *reinterpret_cast<float4 *>(dM + j * S_v + ii) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
 
@@ -161,8 +178,9 @@ gated_delta_net_back_cuda(
     // re-run this segment forward from its checkpoint: seg[x] = the state before token t0 + x
     {
         const float * ck = ckpt + s * SS + j * S_v;
-        for (int i = 0; i < S_v; ++i) {
-            seg[j * S_v + i] = ck[i];
+        #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+            *reinterpret_cast<float4 *>(seg + j * S_v + ii) = *reinterpret_cast<const float4 *>(ck + ii);
         }
         for (int64_t tt = t0; tt < t1; ++tt) {
             fwd_step(seg + (tt - t0) * SS + j * S_v, seg + (tt - t0 + 1) * SS + j * S_v, tt);
@@ -190,27 +208,43 @@ gated_delta_net_back_cuda(
         const int64_t slot = T - 1 - t;
         if (!zero_snapshot && slot < K) {
             const float * gs = gs_all + slot * snap + (iv3 * H + iv1) * SS + j * S_v;
-            for (int i = 0; i < S_v; ++i) {
-                dMj[i] += gs[i];
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                float4 d4 = *reinterpret_cast<float4 *>(dMj + ii);
+                const float4 g4 = *reinterpret_cast<const float4 *>(gs + ii);
+                d4.x += g4.x; d4.y += g4.y; d4.z += g4.z; d4.w += g4.w;
+                *reinterpret_cast<float4 *>(dMj + ii) = d4;
             }
         }
 
         // o = scale S^T q:  dq_i += scale sum_j M[j][i] gy_j ;  dM[j][i] += scale gy_j q_i
         {
             const float gyj = gy_s[j];
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                float4 d4 = *reinterpret_cast<float4 *>(dMj + ii);
+                const float4 q4 = *reinterpret_cast<const float4 *>(&q_s[ii]);
+                const float c = scale * gyj;
+                d4.x += c * q4.x; d4.y += c * q4.y; d4.z += c * q4.z; d4.w += c * q4.w;
+                *reinterpret_cast<float4 *>(dMj + ii) = d4;
+            }
             for (int s = 0; s < S_v; ++s) {
                 const int i = (j + s) & (S_v - 1);
                 atomicAdd(&acc_dq[i], M1j[i] * gyj);
-                dMj[i] += scale * gyj * q_s[i];
             }
         }
 
         // recompute S', u, delta for this step
         float u = 0.0f;
-        for (int i = 0; i < S_v; ++i) {
-            const float mp = M0j[i] * a_s[i];
-            Mpj[i] = mp;
-            u += mp * k_s[i];
+        #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+            const float4 m4 = *reinterpret_cast<const float4 *>(M0j + ii);
+            const float4 a4 = *reinterpret_cast<const float4 *>(&a_s[ii]);
+            const float4 k4 = *reinterpret_cast<const float4 *>(&k_s[ii]);
+            float4 mp;
+            mp.x = m4.x * a4.x; mp.y = m4.y * a4.y; mp.z = m4.z * a4.z; mp.w = m4.w * a4.w;
+            *reinterpret_cast<float4 *>(Mpj + ii) = mp;
+            u += mp.x * k4.x + mp.y * k4.y + mp.z * k4.z + mp.w * k4.w;
         }
         u_s[j]     = u;
         delta_s[j] = (v_s[j] - u) * b;
@@ -220,9 +254,14 @@ gated_delta_net_back_cuda(
         {
             float dd = 0.0f;
             const float dlj = delta_s[j];
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                const float4 d4 = *reinterpret_cast<const float4 *>(dMj + ii);
+                const float4 k4 = *reinterpret_cast<const float4 *>(&k_s[ii]);
+                dd += d4.x * k4.x + d4.y * k4.y + d4.z * k4.z + d4.w * k4.w;
+            }
             for (int s = 0; s < S_v; ++s) {
                 const int i = (j + s) & (S_v - 1);
-                dd += dMj[i] * k_s[i];
                 atomicAdd(&acc_dk[i], dMj[i] * dlj);
             }
             dd_s[j] = dd;
@@ -243,9 +282,15 @@ gated_delta_net_back_cuda(
         // u = S'^T k:  dM[j][i] += k_i du_j ;  dk_i += sum_j S'[j][i] du_j
         {
             const float duj = du_s[j];
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                float4 d4 = *reinterpret_cast<float4 *>(dMj + ii);
+                const float4 k4 = *reinterpret_cast<const float4 *>(&k_s[ii]);
+                d4.x += k4.x * duj; d4.y += k4.y * duj; d4.z += k4.z * duj; d4.w += k4.w * duj;
+                *reinterpret_cast<float4 *>(dMj + ii) = d4;
+            }
             for (int s = 0; s < S_v; ++s) {
                 const int i = (j + s) & (S_v - 1);
-                dMj[i] += k_s[i] * duj;
                 atomicAdd(&acc_dk[i], Mpj[i] * duj);
             }
         }
@@ -254,15 +299,23 @@ gated_delta_net_back_cuda(
         // then dS_prev = a (.) dS'
         {
             float dg_local = 0.0f;
-            for (int s = 0; s < S_v; ++s) {
-                const int i = (j + s) & (S_v - 1);
-                const float c = dMj[i] * Mpj[i];
-                if (kda) {
-                    atomicAdd(&acc_dg[i], c);
-                } else {
-                    dg_local += c;
+            if (kda) {
+                // dg_i uses dM before the a_s scaling below
+                for (int s = 0; s < S_v; ++s) {
+                    const int i = (j + s) & (S_v - 1);
+                    atomicAdd(&acc_dg[i], dMj[i] * Mpj[i]);
                 }
-                dMj[i] *= a_s[i];
+            }
+            #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+                float4 d4 = *reinterpret_cast<float4 *>(dMj + ii);
+                const float4 m4 = *reinterpret_cast<const float4 *>(Mpj + ii);
+                const float4 a4 = *reinterpret_cast<const float4 *>(&a_s[ii]);
+                if (!kda) {
+                    dg_local += d4.x * m4.x + d4.y * m4.y + d4.z * m4.z + d4.w * m4.w;
+                }
+                d4.x *= a4.x; d4.y *= a4.y; d4.z *= a4.z; d4.w *= a4.w;
+                *reinterpret_cast<float4 *>(dMj + ii) = d4;
             }
             if (!kda) {
                 const float dg0 = block_sum(dg_local);
@@ -284,8 +337,10 @@ gated_delta_net_back_cuda(
     }
 
     // the initial state's gradient
-    for (int i = 0; i < S_v; ++i) {
-        ds[(iv3 * H + iv1) * SS + j * S_v + i] = dM[j * S_v + i];
+    #pragma unroll
+    for (int ii = 0; ii < S_v; ii += 4) {
+        *reinterpret_cast<float4 *>(ds + (iv3 * H + iv1) * SS + j * S_v + ii) =
+            *reinterpret_cast<const float4 *>(dM + j * S_v + ii);
     }
 }
 
